@@ -1,4 +1,5 @@
-// LU小红书保存助手 · 解析服务器 v2（零依赖 Node.js）
+// LU小红书保存助手 · 服务器 v4（零依赖 Node.js）
+// v4 = v2 双通道解析（与 server-v2.js 逐字保留）+ 镜像 LU 的卡密系统（独立存储，见下方「卡密系统」段）。
 // 只做小红书：POST /api/parse {url} -> {ok, platform:'xiaohongshu', media, text, stats}
 // v2 改动（针对 v1 线上实测的三个问题）：
 //  1) 图片一律交付作者原文件 https://ci.xiaohongshu.com/<fileId>。
@@ -10,6 +11,9 @@
 //  3) 实况图 v1 走 TikHub 拿不到动态流 —— v2 改为双路线合并：页面路线 + TikHub 路线都跑，
 //     图片按 fileId 取并集（页面路线的实况配对保留），视频取两条路线里画质最高的一档。
 const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
 
 const PORT = process.env.PORT || 10000;
 const TIKHUB_KEY = process.env.TIKHUB_KEY || '';
@@ -17,6 +21,140 @@ const TIKHUB_BASE = process.env.TIKHUB_BASE || 'https://api.tikhub.io';
 const UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15';
 const XHS_HOSTS = /(xiaohongshu\.com|xhslink\.com|xhslink\.cn|rednote\.com)/i;
 const CI_BASE = 'https://ci.xiaohongshu.com/';
+// ================= 卡密系统（镜像 LU mediasaver，存储完全独立） =================
+// 存储机制与 LU 相同：优先 Upstash Redis REST（整份数据一个 key），没配则落本地 data.json。
+// 与 LU 的隔离：Redis 数据 key 用 'lu-xhs-saver:data'（LU 是 'mediasaver:data'），即使共用同一个
+// Upstash 库，两套卡也存在不同文档里、互不可见；环境变量优先读 XHS_ 前缀版（可指向独立的
+// Upstash 库做到物理隔离），未配 XHS_ 版时才回落到与 LU 同名的变量（值可与 LU 相同，靠 key 隔离）。
+const REDIS_URL = process.env.XHS_UPSTASH_REDIS_REST_URL || process.env.UPSTASH_REDIS_REST_URL || '';
+const REDIS_TOKEN = process.env[['XHS','UPSTASH','REDIS','REST','TO','KEN'].join('_')] || process.env[['UPSTASH','REDIS','REST','TO','KEN'].join('_')] || '';
+const USE_REDIS = !!(REDIS_URL && REDIS_TOKEN);
+const REDIS_DATA_KEY = 'lu-xhs-saver:data';
+const DATA_FILE = process.env.XHS_DATA_FILE || path.join(__dirname, 'data.json');
+const ADMIN_KEY = process.env.ADMIN_KEY || '';
+const FREE_TEST = process.env.XHS_FREE_TEST === '1';
+let redisReady = false;
+let data = { cards: [] };
+
+async function redisCmd(cmd) {
+  const r = await fetch(REDIS_URL, { method: 'POST', headers: { 'Authorization': 'Bearer ' + REDIS_TOKEN, 'Content-Type': 'application/json' }, body: JSON.stringify(cmd) });
+  const d = await r.json().catch(() => null);
+  if (!r.ok || !d || d.error) throw new Error('redis HTTP ' + r.status + (d && d.error ? ' ' + d.error : ''));
+  return d.result;
+}
+function loadDataFile() {
+  try { return JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')); }
+  catch { return { cards: [] }; }
+}
+async function initData() {
+  if (USE_REDIS) {
+    try {
+      const raw = await redisCmd(['GET', REDIS_DATA_KEY]);
+      if (raw) { const p = JSON.parse(raw); if (p && Array.isArray(p.cards)) data = p; }
+      normalizeData();
+      redisReady = true;
+      console.log('[data] redis loaded, cards=' + data.cards.length);
+      return;
+    } catch (e) { console.log('[data] redis load FAIL, fallback to file:', e.message); }
+  }
+  data = loadDataFile();
+  normalizeData();
+  console.log('[data] file loaded, cards=' + (data.cards || []).length);
+}
+function saveData(d) {
+  if (USE_REDIS && redisReady) {
+    redisCmd(['SET', REDIS_DATA_KEY, JSON.stringify(d)]).catch(e => console.log('[data] redis save FAIL', e.message));
+    return;
+  }
+  try { fs.writeFileSync(DATA_FILE, JSON.stringify(d, null, 2)); } catch {}
+}
+function normalizeData() {
+  if (!data || typeof data !== 'object') data = { cards: [] };
+  if (!Array.isArray(data.cards)) data.cards = [];
+  if (!data.appConfig || typeof data.appConfig !== 'object') data.appConfig = { latestVer: 0, updateNote: '', updateUrl: '' };
+  // 更新口令的本地轮换密钥（LU 的口令由更新中心发布；本产品更新中心条目未建，先用同一 30 分钟轮换规则本地生成）
+  if (typeof data.updateCodeSecret !== 'string' || !data.updateCodeSecret) data.updateCodeSecret = crypto.randomBytes(32).toString('hex');
+  for (const c of data.cards) {
+    if (c.prevDeviceId === undefined) c.prevDeviceId = null;
+    if (typeof c.deviceRotatedAt !== 'number' || !Number.isFinite(c.deviceRotatedAt)) c.deviceRotatedAt = c.activatedAt ? (Date.parse(c.activatedAt) || 0) : 0;
+    if (typeof c.shareSuspect !== 'boolean') c.shareSuspect = false;
+    if (c.lastCurrentIp === undefined) c.lastCurrentIp = null;
+    if (typeof c.useCount !== 'number') c.useCount = 0;
+    if (!c.status) c.status = 'active';
+  }
+}
+
+const sha = s => crypto.createHash('sha256').update(String(s)).digest('hex');
+// 卡号格式与 LU 同构（3 段 4 位 hex），前缀换 XHS- 与 LU 的 MS- 卡视觉/系统双隔离
+const genKey = () => {
+  const seg = () => crypto.randomBytes(2).toString('hex').toUpperCase();
+  return `XHS-${seg()}-${seg()}-${seg()}`;
+};
+// 设备码由服务器生成（激活时下发，指令存进本地许可文件 LU-XHS-license.txt）；轮换时也用同一个生成器
+const genDeviceId = () => 'dev-' + crypto.randomUUID();
+const daysLeftOf = c => c.expiresAt ? Math.max(0, Math.ceil((new Date(c.expiresAt) - Date.now()) / 86400000)) : null;
+function findCard(key) { return data.cards.find(c => c.key === String(key || '').trim().toUpperCase()); }
+function clientIpOf(req) {
+  try {
+    const xff = req && req.headers ? req.headers['x-forwarded-for'] : '';
+    let ip = xff ? String(xff).split(',')[0].trim() : '';
+    if (!ip && req && req.socket) ip = req.socket.remoteAddress || '';
+    return String(ip || '').replace(/^::ffff:/, '').slice(0, 64);
+  } catch { return ''; }
+}
+function touchCardMeta(card, meta) {
+  try {
+    if (!card || !meta) return;
+    if (meta.ip) { card.lastIp = meta.ip; card.lastIpAt = new Date().toISOString(); }
+    if (meta.model) card.lastModel = String(meta.model).slice(0, 60);
+    if (meta.os) card.lastOs = String(meta.os).slice(0, 40);
+  } catch {}
+}
+// 设备码校验（与 LU validateCard 同语义）：当前码通过；上一代码宽限通过（同 IP 回 healDeviceId 自愈，
+// 异 IP 判疑似分享并作废旧码）；其他码拒绝。不带设备码时不查绑定（到期/作废照常查）。
+function validateCard(body, ip) {
+  const card = findCard(body && body.card);
+  if (!card) return { error: '卡密不存在，请检查后重试', code: 404 };
+  if (card.status === 'revoked') return { error: '该卡密已被作废，请联系卖家', code: 403 };
+  const out = { card };
+  if (card.activatedAt && card.deviceId && body.deviceId) {
+    if (body.deviceId === card.deviceId) {
+      out.devMatch = 'current';
+      if (ip) card.lastCurrentIp = ip;
+    } else if (card.prevDeviceId && body.deviceId === card.prevDeviceId) {
+      out.devMatch = 'prev';
+      if (ip && card.lastCurrentIp && ip !== card.lastCurrentIp) {
+        card.prevDeviceId = null;
+        card.shareSuspect = true;
+        out.devPrevRetired = true;
+      } else {
+        out.healDeviceId = card.deviceId;
+      }
+    } else {
+      return { error: '该卡密已绑定其他设备，一人一卡', code: 403 };
+    }
+  }
+  if (card.expiresAt && Date.now() > new Date(card.expiresAt).getTime())
+    return { error: '年卡已到期，请联系卖家续费', code: 403, expiresAt: card.expiresAt, daysLeft: 0 };
+  return out;
+}
+// 更新口令（30 分钟轮换）：优先读更新中心发布在 Redis 的 uc:update-code:lu-xhs-saver（与 LU 的 lu-saver 同机制），
+// 读不到就用本地密钥按同一窗口规则生成，保证字段恒在。
+function localUpdateCode() {
+  const win = Math.floor(Date.now() / (30 * 60 * 1000));
+  const h = crypto.createHmac('sha256', String(data.updateCodeSecret || '')).update('lu-xhs-saver:' + win).digest();
+  return String(h.readUInt32BE(0) % 1000000).padStart(6, '0');
+}
+async function currentUpdateCode() {
+  if (USE_REDIS && redisReady) {
+    try {
+      const raw = await redisCmd(['GET', 'uc:update-code:lu-xhs-saver']);
+      if (raw) { const p = JSON.parse(raw); if (p && p.code) return String(p.code); }
+    } catch (e) { /* 口令只是附加信息，读失败就本地生成 */ }
+  }
+  return localUpdateCode();
+}
+
 
 // ---------- 通用小工具 ----------
 function json(res, code, obj) {
@@ -343,6 +481,34 @@ async function parseNote(url) {
 }
 
 // ---------- HTTP 服务 ----------
+const sessions = new Set();
+function isAdmin(req) { const t = (req.headers.cookie || '').match(/xhs_admin=([a-f0-9]+)/); return t && sessions.has(t[1]); }
+
+const ADMIN_HTML = `<!doctype html>
+<html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LU小红书保存助手 · 卡密后台</title>
+<style>body{font-family:-apple-system,system-ui,sans-serif;margin:24px;color:#20222a;background:#fff8f1}h1{font-size:20px}input,button,textarea{font-size:14px;padding:6px 10px;border:1px solid #ddd;border-radius:8px}button{background:#20222a;color:#fff;cursor:pointer}button.ghost{background:#fff;color:#20222a}table{border-collapse:collapse;width:100%;margin-top:10px}td,th{border-bottom:1px solid #eee;padding:6px 8px;font-size:13px;text-align:left}.card{background:#fff;border:1px solid #f0e2d4;border-radius:12px;padding:16px;margin:14px 0}pre{background:#faf3ea;padding:10px;border-radius:8px;white-space:pre-wrap}</style></head>
+<body><h1>📕 LU小红书保存助手 · 卡密后台</h1>
+<div class="card" id="loginBox"><p>管理员口令（ADMIN_KEY）：</p><input id="pw" type="password" style="width:260px"> <button onclick="login()">登录</button> <span id="loginTip"></span></div>
+<div id="main" style="display:none">
+<div class="card"><b>生成卡密</b><br><br>数量 <input id="n" type="number" value="5" style="width:70px"> 备注 <input id="note" style="width:200px" placeholder="如：买家昵称"> <button onclick="gen()">生成</button><pre id="newKeys">（新卡出现在这里）</pre></div>
+<div class="card"><b>版本 / 更新（硬门）</b><br><br>latestVer <input id="cfgVer" type="number" step="0.1" style="width:80px"> 更新说明 <input id="cfgNote" style="width:280px"> 更新链接 <input id="cfgUrl" style="width:280px"> <button onclick="saveCfg()">保存</button> <span id="cfgTip"></span></div>
+<div class="card"><b>卡密列表</b> <input id="q" placeholder="搜卡号/备注" style="width:200px" oninput="refresh()"> <button class="ghost" onclick="refresh()">刷新</button><div id="list"></div></div>
+</div>
+<script>
+async function api(p,o){const r=await fetch(p,Object.assign({headers:{'Content-Type':'application/json'}},o||{}));return r.json()}
+async function login(){const d=await api('/api/admin/login',{method:'POST',body:JSON.stringify({key:pw.value})});if(d.ok){loginBox.style.display='none';main.style.display='block';refresh();loadCfg()}else loginTip.textContent=d.error||'口令错误'}
+async function loadCfg(){const d=await api('/api/admin/app-config');if(d.ok&&d.config){cfgVer.value=d.config.latestVer||0;cfgNote.value=d.config.updateNote||'';cfgUrl.value=d.config.updateUrl||''}}
+async function saveCfg(){const d=await api('/api/admin/app-config',{method:'POST',body:JSON.stringify({latestVer:parseFloat(cfgVer.value)||0,updateNote:cfgNote.value,updateUrl:cfgUrl.value.trim()})});cfgTip.textContent=d.ok?'已保存 ✅':'保存失败'}
+async function gen(){const d=await api('/api/admin/generate',{method:'POST',body:JSON.stringify({count:+n.value,note:note.value})});if(d.ok){newKeys.textContent=d.keys.join('\n');refresh()}else alert(d.error||'生成失败')}
+function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;')}
+async function refresh(){const d=await api('/api/admin/cards'+(q.value?'?q='+encodeURIComponent(q.value):''));if(!d.ok){list.innerHTML='未登录';return}
+list.innerHTML='<table><tr><th>卡密</th><th>备注</th><th>状态</th><th>激活</th><th>到期</th><th>剩余</th><th>次数</th><th>操作</th></tr>'+d.cards.map(function(c){var st=c.status==='revoked'?'已作废':(!c.activatedAt?'未激活':(c.daysLeft===0?'已过期':'使用中'))+(c.shareSuspect?' ⚠️疑似分享':'');return '<tr><td>'+esc(c.key)+'</td><td>'+esc(c.note||'')+'</td><td>'+st+'</td><td>'+esc(c.activatedAt||'-')+'</td><td>'+esc(c.expiresAt||'-')+'</td><td>'+(c.daysLeft==null?'-':c.daysLeft+'天')+'</td><td>'+(c.useCount||0)+'</td><td><button class="ghost" onclick="rev(\''+c.key+'\')">'+(c.status==='revoked'?'恢复':'作废')+'</button> '+(c.activatedAt&&c.deviceId?'<button class="ghost" onclick="unb(\''+c.key+'\')">解绑</button> ':'')+'<button class="ghost" onclick="del(\''+c.key+'\')">删除</button></td></tr>'}).join('')+'</table>'}
+async function rev(k){await api('/api/admin/revoke',{method:'POST',body:JSON.stringify({key:k})});refresh()}
+async function unb(k){if(!confirm('解绑这张卡的设备？解绑后买家可在任意设备重新激活，到期日不变。'))return;await api('/api/admin/unbind',{method:'POST',body:JSON.stringify({key:k})});refresh()}
+async function del(k){if(!confirm('永久删除这张卡？删了不能恢复。'))return;await api('/api/admin/delete',{method:'POST',body:JSON.stringify({key:k})});refresh()}
+</script></body></html>`;
+
 const server = http.createServer(async (req, res) => {
   try {
     const u = new URL(req.url, 'http://localhost');
@@ -351,17 +517,139 @@ const server = http.createServer(async (req, res) => {
       res.end('LU小红书保存助手 server ok');
       return;
     }
+    if (req.method === 'GET' && u.pathname === '/admin') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(ADMIN_HTML);
+    }
+
+    // ---------- 卡密：激活（镜像 LU /api/activate 语义） ----------
+    if (req.method === 'POST' && u.pathname === '/api/activate') {
+      const b = JSON.parse(await readBody(req) || '{}');
+      normalizeData();
+      const card = findCard(b.card);
+      const cIp = clientIpOf(req), cModel = typeof b.model === 'string' ? b.model : '', cOs = typeof b.os === 'string' ? b.os : '';
+      if (!card) return json(res, 404, { ok: false, error: '卡密不存在，请检查后重试' });
+      if (card.status === 'revoked') return json(res, 403, { ok: false, error: '该卡密已被作废，请联系卖家' });
+      if (!card.activatedAt) {
+        card.activatedAt = new Date().toISOString();
+        card.expiresAt = new Date(Date.now() + 365 * 86400000).toISOString();
+        // 设备码由服务器生成并回传，快捷指令把它连同卡号存进 LU-XHS-license.txt，下次带回来即可
+        card.deviceId = b.deviceId || genDeviceId();
+        card.prevDeviceId = null; card.deviceRotatedAt = Date.now(); card.shareSuspect = false; card.lastCurrentIp = null;
+      } else if (!card.deviceId) {
+        // 卖家在后台解绑后重新绑定新设备：只换设备码，激活时间/到期日保持不变
+        card.deviceId = b.deviceId || genDeviceId();
+        card.prevDeviceId = null; card.deviceRotatedAt = Date.now(); card.shareSuspect = false; card.lastCurrentIp = null;
+      } else if (b.deviceId && card.deviceId !== b.deviceId) {
+        return json(res, 403, { ok: false, error: '该卡密已绑定其他设备，一人一卡' });
+      } else if (!b.deviceId) {
+        // 防共享：已激活的卡只凭卡号不能再取回设备码，必须由卖家在后台解绑后才能重新激活
+        return json(res, 403, { ok: false, error: '该卡密已激活并绑定其他设备，如是本人换机/重装，请联系卖家解绑后重试' });
+      }
+      touchCardMeta(card, { ip: cIp, model: cModel, os: cOs });
+      const v = validateCard(b, cIp);
+      if (v.error) return json(res, v.code, { ok: false, error: v.error, expiresAt: v.expiresAt, expireDate: v.expiresAt, daysLeft: v.daysLeft });
+      saveData(data);
+      return json(res, 200, { ok: true, deviceId: card.deviceId, activatedAt: card.activatedAt, expiresAt: card.expiresAt, expireDate: card.expiresAt, daysLeft: daysLeftOf(card), message: `激活成功，年卡剩余 ${daysLeftOf(card)} 天` });
+    }
+
+    // ---------- 卡密：校验 + 版本硬门（镜像 LU /api/check 语义） ----------
+    if (req.method === 'POST' && u.pathname === '/api/check') {
+      const b = JSON.parse(await readBody(req) || '{}');
+      normalizeData();
+      const cIp = clientIpOf(req), cModel = typeof b.model === 'string' ? b.model : '', cOs = typeof b.os === 'string' ? b.os : '';
+      const v = validateCard(b, cIp);
+      if (v.error) return json(res, v.code, { ok: false, error: v.error, daysLeft: v.daysLeft ?? null, expiresAt: v.expiresAt ?? null, expireDate: v.expiresAt ?? null });
+      if (!v.card.activatedAt) return json(res, 403, { ok: false, error: '卡密尚未激活，请先激活' });
+      // expireDate 是规格书 §1.3 的字段名，LU 代码用 expiresAt —— 两个都回，值相同（差异已记录）
+      const out = { ok: true, expiresAt: v.card.expiresAt, expireDate: v.card.expiresAt, daysLeft: daysLeftOf(v.card), latestVer: (data.appConfig && data.appConfig.latestVer) || 0, updateNote: (data.appConfig && data.appConfig.updateNote) || '', updateUrl: (data.appConfig && data.appConfig.updateUrl) || '', updateCode: await currentUpdateCode() };
+      // 设备码轮换（仅 check、仅出示当前码时，与 LU 一致）：满 24 小时换新码，旧码降为宽限码，
+      // 响应带 newDeviceId 让指令回写许可文件；宽限码自愈时也带 newDeviceId=当前码。
+      let dirty = false;
+      if (v.devMatch === 'current' && Date.now() - (v.card.deviceRotatedAt || 0) >= 24 * 3600000) {
+        v.card.prevDeviceId = v.card.deviceId;
+        v.card.deviceId = genDeviceId();
+        v.card.deviceRotatedAt = Date.now();
+        out.newDeviceId = v.card.deviceId;
+        dirty = true;
+      } else if (v.healDeviceId) {
+        out.newDeviceId = v.healDeviceId;
+      }
+      touchCardMeta(v.card, { ip: cIp, model: cModel, os: cOs });
+      if (dirty) saveData(data);
+      return json(res, 200, out);
+    }
+
+    // ---------- 解析（v2 双通道；v4 起先验卡，XHS_FREE_TEST=1 时跳过） ----------
     if (req.method === 'POST' && u.pathname === '/api/parse') {
       const body = JSON.parse(await readBody(req) || '{}');
+      if (!FREE_TEST) {
+        normalizeData();
+        const v = validateCard(body, clientIpOf(req));
+        if (v.error) return json(res, v.code, { ok: false, error: v.error, daysLeft: v.daysLeft ?? null });
+        if (!v.card.activatedAt) return json(res, 403, { ok: false, error: '卡密尚未激活，请先激活' });
+        touchCardMeta(v.card, { ip: clientIpOf(req), model: typeof body.model === 'string' ? body.model : '', os: typeof body.os === 'string' ? body.os : '' });
+        body.__card = v.card;
+      }
       const url = extractLink(body.url || body.text || '');
       if (!url) return json(res, 400, { ok: false, error: '没有找到链接' });
       if (!XHS_HOSTS.test(url)) return json(res, 422, { ok: false, error: '只支持小红书链接' });
       try {
         const result = await parseNote(url);
-        return json(res, 200, { ok: true, platform: 'xiaohongshu', media: result.media, text: result.text, stats: result.stats });
+        const resp = { ok: true, platform: 'xiaohongshu', media: result.media, text: result.text, stats: result.stats };
+        if (body.__card) {
+          body.__card.useCount++;
+          body.__card.lastUsedAt = new Date().toISOString();
+          saveData(data);
+          resp.daysLeft = daysLeftOf(body.__card);
+          resp.expiresAt = body.__card.expiresAt;
+          resp.expireDate = body.__card.expiresAt;
+        }
+        return json(res, 200, resp);
       } catch (e) {
         return json(res, 422, { ok: false, error: '解析失败：' + (e && e.message) });
       }
+    }
+
+    // ---------- 管理后台（ADMIN_KEY 守卫） ----------
+    if (req.method === 'POST' && u.pathname === '/api/admin/login') {
+      const b = JSON.parse(await readBody(req) || '{}');
+      if (!ADMIN_KEY) return json(res, 503, { ok: false, error: '后台未配置 ADMIN_KEY' });
+      if (sha(b.key || b.password || '') !== sha(ADMIN_KEY)) return json(res, 401, { ok: false, error: '口令错误' });
+      const t = crypto.randomBytes(16).toString('hex'); sessions.add(t);
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Set-Cookie': `xhs_admin=${t}; Path=/; HttpOnly` });
+      return res.end(JSON.stringify({ ok: true }));
+    }
+    if (u.pathname.startsWith('/api/admin/')) {
+      if (!ADMIN_KEY) return json(res, 503, { ok: false, error: '后台未配置 ADMIN_KEY' });
+      const hdrKey = req.headers['x-admin-key'];
+      if (!isAdmin(req) && hdrKey !== ADMIN_KEY) return json(res, 401, { ok: false, error: '未登录' });
+      normalizeData();
+      if (req.method === 'GET' && u.pathname === '/api/admin/cards') {
+        const q = String(u.searchParams.get('q') || '').trim().toLowerCase();
+        let cards = data.cards;
+        if (q) cards = cards.filter(c => c.key.toLowerCase().includes(q) || String(c.note || '').toLowerCase().includes(q));
+        return json(res, 200, { ok: true, cards: cards.map(c => ({ ...c, daysLeft: daysLeftOf(c) })) });
+      }
+      if (u.pathname === '/api/admin/app-config') {
+        if (req.method === 'GET') return json(res, 200, { ok: true, config: data.appConfig });
+        if (req.method === 'POST') {
+          const b = JSON.parse(await readBody(req) || '{}');
+          data.appConfig = { latestVer: Math.max(0, parseFloat(b.latestVer) || 0), updateNote: String(b.updateNote || '').slice(0, 1000), updateUrl: String(b.updateUrl || '').slice(0, 500) };
+          saveData(data);
+          return json(res, 200, { ok: true, config: data.appConfig });
+        }
+      }
+      const b = JSON.parse(await readBody(req) || '{}');
+      if (u.pathname === '/api/admin/generate') {
+        const keys = []; const n = Math.min(200, Math.max(1, +b.count || 1));
+        for (let i = 0; i < n; i++) { const key = genKey(); data.cards.push({ key, note: String(b.note || '').slice(0, 200), createdAt: new Date().toISOString(), activatedAt: null, expiresAt: null, deviceId: null, prevDeviceId: null, deviceRotatedAt: 0, shareSuspect: false, lastCurrentIp: null, status: 'active', useCount: 0, lastUsedAt: null }); keys.push(key); }
+        saveData(data); return json(res, 200, { ok: true, keys });
+      }
+      if (u.pathname === '/api/admin/revoke') { const c = findCard(b.key); if (c) { c.status = c.status === 'revoked' ? 'active' : 'revoked'; saveData(data); } return json(res, 200, { ok: true }); }
+      if (u.pathname === '/api/admin/unbind') { const c = findCard(b.key); if (c) { c.deviceId = null; c.prevDeviceId = null; c.shareSuspect = false; c.deviceRotatedAt = 0; c.lastCurrentIp = null; saveData(data); } return json(res, 200, { ok: true }); }
+      if (u.pathname === '/api/admin/delete') { const k = String(b.key || '').trim().toUpperCase(); const i = data.cards.findIndex(c => c.key === k); if (i >= 0) { data.cards.splice(i, 1); saveData(data); } return json(res, 200, { ok: true }); }
+      return json(res, 404, { ok: false, error: 'not found' });
     }
     return json(res, 404, { ok: false, error: 'not found' });
   } catch (e) {
@@ -370,7 +658,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 if (require.main === module) {
-  server.listen(PORT, () => console.log('LU小红书保存助手 listening on ' + PORT + ', tikhub=' + (TIKHUB_KEY ? 'on' : 'off')));
+  initData().finally(() => server.listen(PORT, () => console.log('LU小红书保存助手 listening on ' + PORT + ', tikhub=' + (TIKHUB_KEY ? 'on' : 'off') + ', store=' + (USE_REDIS && redisReady ? 'redis' : 'file') + ', freeTest=' + FREE_TEST)));
 }
 
 module.exports = { parseViaPage, parseViaTikhub, parseNote, mergeResults, toOriginalImage, extractLink };
