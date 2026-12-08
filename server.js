@@ -15,6 +15,11 @@
 //    XHS_CACHE_OFF=1 可关）；②评论抽取（页面路线从 __INITIAL_STATE__ 里按形状找评论数组，含楼中楼，
 //    按点赞降序取前 20，评论图一律 originUrl 原图）；③笔记元数据 meta（发布时间/点赞/收藏/评论/分享数，
 //    双路线 tolerant 抽取，合并时 TikHub 非空优先）。
+// v4.5 改动：经营记账 + 看板后台。①每次解析记一笔账（实际 TikHub 调用数×单价、耗时、成败、
+// 命中缓存、热门帖子），按天聚合存 data.usage（保留 35 天）+ data.totals 累计；激活/发卡也入账，
+// 营收估算 = 新激活 × appConfig.priceRmb（默认 25.9，后台可改）。②TikHub 余额走官方
+// get_user_info（服务器缓存 15 分钟，美元按 USD_CNY 折人民币）。③/admin 换成 LU 同款工作台
+// 看板：KPI 卡片 + 可折叠分区 + 30 秒自动刷新；新增 GET /api/admin/stats 聚合接口。
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
@@ -77,6 +82,9 @@ function normalizeData() {
   if (!data || typeof data !== 'object') data = { cards: [] };
   if (!Array.isArray(data.cards)) data.cards = [];
   if (!data.appConfig || typeof data.appConfig !== 'object') data.appConfig = { latestVer: 0, updateNote: '', updateUrl: '' };
+  if (data.appConfig.priceRmb === undefined) data.appConfig.priceRmb = 25.9;
+  if (!data.usage || typeof data.usage !== 'object') data.usage = {};
+  if (!data.totals || typeof data.totals !== 'object') data.totals = { parses: 0, success: 0, fail: 0, cost: 0, cacheHits: 0, cacheSaved: 0, activations: 0, revenue: 0, generated: 0, cacheEntries: 0, msTotal: 0 };
   // 更新口令的本地轮换密钥（LU 的口令由更新中心发布；本产品更新中心条目未建，先用同一 30 分钟轮换规则本地生成）
   if (typeof data.updateCodeSecret !== 'string' || !data.updateCodeSecret) data.updateCodeSecret = crypto.randomBytes(32).toString('hex');
   for (const c of data.cards) {
@@ -85,6 +93,7 @@ function normalizeData() {
     if (typeof c.shareSuspect !== 'boolean') c.shareSuspect = false;
     if (c.lastCurrentIp === undefined) c.lastCurrentIp = null;
     if (typeof c.useCount !== 'number') c.useCount = 0;
+    if (typeof c.costTotal !== 'number') c.costTotal = 0;
     if (!c.status) c.status = 'active';
   }
 }
@@ -160,6 +169,56 @@ async function currentUpdateCode() {
   return localUpdateCode();
 }
 
+
+
+// ---------- v4.5 经营记账 ----------
+const COST_IMAGE_CALL = parseFloat(process.env.XHS_COST_IMAGE_CALL || '0.1');
+const COST_VIDEO_CALL = parseFloat(process.env.XHS_COST_VIDEO_CALL || '0.1');
+const USD_CNY = parseFloat(process.env.USD_CNY || '7.2');
+function dayKeyOf(ts) { try { return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(ts || Date.now())); } catch { return new Date(ts || Date.now()).toISOString().slice(0, 10); } }
+function dayBucket(key) {
+  normalizeData();
+  if (!data.usage[key]) data.usage[key] = { parses: 0, success: 0, fail: 0, users: {}, tikhubCalls: 0, cost: 0, cacheHits: 0, cacheSaved: 0, activations: 0, revenue: 0, generated: 0, msTotal: 0, failures: [], hot: {} };
+  const keys = Object.keys(data.usage).sort();
+  while (keys.length > 35) delete data.usage[keys.shift()];
+  return data.usage[key];
+}
+function callCost(calls) { let c = 0; for (const p of calls || []) { if (String(p).includes('get_video_note_detail')) c += COST_VIDEO_CALL; else if (String(p).includes('get_image_note_detail')) c += COST_IMAGE_CALL; } return Math.round(c * 1000) / 1000; }
+function recordParse(o) {
+  try {
+    const b = dayBucket(dayKeyOf(Date.now()));
+    b.parses++;
+    if (o.ok) b.success++; else { b.fail++; if (o.error) { b.failures.unshift({ t: new Date().toISOString(), card: o.cardKey || '', err: String(o.error).slice(0, 120) }); b.failures = b.failures.slice(0, 50); } }
+    if (o.cardKey) b.users[o.cardKey] = 1;
+    b.tikhubCalls += o.tikhubCalls || 0;
+    b.cost = Math.round((b.cost + (o.cost || 0)) * 1000) / 1000;
+    b.msTotal += o.ms || 0;
+    if (o.cached) { b.cacheHits++; b.cacheSaved = Math.round((b.cacheSaved + (o.saved || 0)) * 1000) / 1000; }
+    if (o.noteId) { const h = b.hot[o.noteId] || (b.hot[o.noteId] = { n: 0, title: '' }); h.n++; if (o.title) h.title = String(o.title).slice(0, 60); }
+    data.totals.parses++;
+    if (o.ok) data.totals.success++; else data.totals.fail++;
+    data.totals.cost = Math.round((data.totals.cost + (o.cost || 0)) * 1000) / 1000;
+    data.totals.msTotal += o.ms || 0;
+    if (o.cached) { data.totals.cacheHits++; data.totals.cacheSaved = Math.round((data.totals.cacheSaved + (o.saved || 0)) * 1000) / 1000; }
+    if (o.card) o.card.costTotal = Math.round(((o.card.costTotal || 0) + (o.cost || 0)) * 1000) / 1000;
+  } catch {}
+}
+let balCache = { at: 0, val: null };
+async function tikhubBalance() {
+  if (!TIKHUB_KEY) return { ok: false, error: '未配置 TIKHUB_KEY' };
+  if (balCache.val && Date.now() - balCache.at < 15 * 60 * 1000) return balCache.val;
+  try {
+    const r = await fetch(TIKHUB_BASE + '/api/v1/tikhub/user/get_user_info', { headers: { 'Authorization': 'Bearer ' + TIKHUB_KEY, 'Accept': 'application/json' } });
+    const d = await r.json().catch(() => null);
+    const ud = (d && d.data && d.data.user_data) || (d && d.user_data) || (d && d.data) || {};
+    const usd = Number(ud.balance);
+    if (!Number.isFinite(usd)) throw new Error('余额字段缺失');
+    const free = Number(ud.free_credit !== undefined ? ud.free_credit : (ud.freeCredit !== undefined ? ud.freeCredit : ud.credit));
+    const val = { ok: true, usd, rmb: Math.round(usd * USD_CNY * 100) / 100, freeUsd: Number.isFinite(free) ? free : null, at: new Date().toISOString() };
+    balCache = { at: Date.now(), val };
+    return val;
+  } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
+}
 
 // ---------- 通用小工具 ----------
 function json(res, code, obj) {
@@ -370,6 +429,7 @@ async function cacheGet(id) {
 async function cacheSet(id, result) {
   if (CACHE_OFF || !id || !result || !Array.isArray(result.media) || !result.media.length) return;
   const raw = JSON.stringify({ t: Date.now(), result });
+  try { if (data.totals) data.totals.cacheEntries = (data.totals.cacheEntries || 0) + 1; } catch {}
   try {
     if (USE_REDIS && redisReady) await redisCmd(['SET', 'lu-xhs-saver:cache:' + id, raw]);
     else memCache.set(id, raw);
@@ -378,7 +438,8 @@ async function cacheSet(id, result) {
 function noteIdFromUrl(s) { const m = String(s || '').match(/(?:discovery\/item|explore)\/([0-9a-f]{16,32})/i); return m ? m[1] : null; }
 
 // ---------- TikHub 路线 ----------
-async function tikhub(p) {
+async function tikhub(p, ctx) {
+  if (ctx && Array.isArray(ctx.calls)) ctx.calls.push(p);
   const r = await fetch(TIKHUB_BASE + p, { headers: { 'Authorization': 'Bearer ' + TIKHUB_KEY, 'Accept': 'application/json' } });
   const d = await r.json().catch(() => null);
   if (!r.ok || !d || (d.code !== undefined && d.code !== 200)) throw new Error('TikHub HTTP ' + r.status + (d && d.message ? '：' + d.message : ''));
@@ -390,9 +451,9 @@ function xhsNote(data) {
   return (Array.isArray(arr) && arr[0] && Array.isArray(arr[0].note_list)) ? arr[0].note_list[0] : null;
 }
 
-async function parseViaTikhub(url) {
+async function parseViaTikhub(url, ctx) {
   const q = 'share_text=' + encodeURIComponent(url);
-  const d1 = await tikhub('/api/v1/xiaohongshu/app_v2/get_image_note_detail?' + q);
+  const d1 = await tikhub('/api/v1/xiaohongshu/app_v2/get_image_note_detail?' + q, ctx);
   const note = xhsNote(d1);
   if (!note) throw new Error('小红书没有返回笔记内容');
   const list = Array.isArray(note.images_list) ? note.images_list : [];
@@ -415,7 +476,7 @@ async function parseViaTikhub(url) {
     if (best) video = streamDims(best);
   } else if (isVideo) {
     try {
-      const d2 = await tikhub('/api/v1/xiaohongshu/app_v2/get_video_note_detail?' + q);
+      const d2 = await tikhub('/api/v1/xiaohongshu/app_v2/get_video_note_detail?' + q, ctx);
       const vn = xhsNote(d2) || note;
       streams = collectStreams(vn);
       console.log('[xhs] videoDetail streams=' + streams.length);
@@ -609,7 +670,7 @@ function mergeResults(page, tik, url) {
   };
 }
 
-async function parseNote(url) {
+async function parseNote(url, ctx) {
   // v4.4 缓存：长链直接按 noteId 查；短链先走免费页面路线拿到 noteId 再查——命中就跳过 TikHub 付费调用
   let noteId = noteIdFromUrl(url);
   if (noteId) {
@@ -624,12 +685,13 @@ async function parseNote(url) {
     if (c) { console.log('[xhs] cache hit ' + noteId); return Object.assign({}, c, { cached: true }); }
   }
   if (TIKHUB_KEY) {
-    try { tik = await parseViaTikhub(url); } catch (e) { lastErr = e; console.log('[xhs] route=tikhub failed: ' + (e && e.message)); }
+    try { tik = await parseViaTikhub(url, ctx); } catch (e) { lastErr = e; console.log('[xhs] route=tikhub failed: ' + (e && e.message)); }
   }
   if (tik && tik.noteId && !noteId) noteId = tik.noteId;
   if (!page && !tik) throw lastErr || new Error('解析失败');
   const merged = mergeResults(page, tik, url);
   if (!merged.media.length) throw new Error('没有解析到任何媒体');
+  merged.noteId = noteId;
   console.log('[xhs] merged images=' + merged.stats.images + ' videos=' + merged.stats.videos + ' livePairs=' + merged.stats.livePairs + ' comments=' + (merged.comments ? merged.comments.length : 0));
   if (noteId) cacheSet(noteId, merged).catch(() => {});
   return merged;
@@ -641,28 +703,91 @@ function isAdmin(req) { const t = (req.headers.cookie || '').match(/xhs_admin=([
 
 const ADMIN_HTML = `<!doctype html>
 <html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>LU小红书保存助手 · 卡密后台</title>
-<style>body{font-family:-apple-system,system-ui,sans-serif;margin:24px;color:#20222a;background:#fff8f1}h1{font-size:20px}input,button,textarea{font-size:14px;padding:6px 10px;border:1px solid #ddd;border-radius:8px}button{background:#20222a;color:#fff;cursor:pointer}button.ghost{background:#fff;color:#20222a}table{border-collapse:collapse;width:100%;margin-top:10px}td,th{border-bottom:1px solid #eee;padding:6px 8px;font-size:13px;text-align:left}.card{background:#fff;border:1px solid #f0e2d4;border-radius:12px;padding:16px;margin:14px 0}pre{background:#faf3ea;padding:10px;border-radius:8px;white-space:pre-wrap}</style></head>
-<body><h1>📕 LU小红书保存助手 · 卡密后台</h1>
+<title>LU小红书保存助手 · 经营看板</title>
+<style>
+body{font-family:-apple-system,system-ui,sans-serif;margin:0;padding:22px;color:#20222a;background:linear-gradient(135deg,#FFF6EC,#FDEFF6,#EEF6FF);min-height:100vh}
+h1{font-size:21px;margin:0 0 4px}
+.sub{color:#8a8f98;font-size:12px;margin-bottom:14px}
+input,button,textarea{font-size:14px;padding:6px 10px;border:1px solid #e5ddd2;border-radius:8px;background:#fff}
+button{background:#20222a;color:#fff;cursor:pointer;border:none;padding:7px 14px}
+button.ghost{background:#fff;color:#20222a;border:1px solid #e5ddd2}
+table{border-collapse:collapse;width:100%;margin-top:10px}
+td,th{border-bottom:1px solid #f0e7da;padding:6px 8px;font-size:13px;text-align:left}
+.card{background:rgba(255,255,255,.88);border:1px solid #f3e4d3;border-radius:16px;padding:16px;margin:14px 0;box-shadow:0 8px 24px rgba(255,153,201,.14)}
+pre{background:#faf3ea;padding:10px;border-radius:8px;white-space:pre-wrap}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(128px,1fr));gap:10px;margin:14px 0}
+.kpi{border-radius:14px;padding:12px 14px}
+.kpi .n{font-size:22px;font-weight:700}
+.kpi .l{font-size:12px;color:#5c6068;margin-top:2px}
+.p1{background:#FFD3E6}.p2{background:#FFF0B3}.p3{background:#CDEFFA}.p4{background:#D8F5E3}.p5{background:#E4DFFF}.p6{background:#FFE3C2}
+.money{color:#E53917}.good{color:#0A6635}.warn{color:#E53917;font-weight:700}
+details.card summary{cursor:pointer;font-weight:700;font-size:15px;list-style:none}
+details.card summary::-webkit-details-marker{display:none}
+.bar{height:8px;border-radius:4px;background:#87D7F5;display:inline-block;vertical-align:middle}
+.small{font-size:12px;color:#8a8f98}
+</style></head>
+<body>
+<h1>📕 LU小红书保存助手 · 经营看板</h1>
+<div class="sub">数据每 30 秒自动刷新 · <span id="updAt">未加载</span> <button class="ghost" onclick="loadStats()">立即刷新</button></div>
 <div class="card" id="loginBox"><p>管理员口令（ADMIN_KEY）：</p><input id="pw" type="password" style="width:260px"> <button onclick="login()">登录</button> <span id="loginTip"></span></div>
 <div id="main" style="display:none">
-<div class="card"><b>生成卡密</b><br><br>数量 <input id="n" type="number" value="5" style="width:70px"> 备注 <input id="note" style="width:200px" placeholder="如：买家昵称"> <button onclick="gen()">生成</button><pre id="newKeys">（新卡出现在这里）</pre></div>
-<div class="card"><b>版本 / 更新（硬门）</b><br><br>latestVer <input id="cfgVer" type="number" step="0.1" style="width:80px"> 更新说明 <input id="cfgNote" style="width:280px"> 更新链接 <input id="cfgUrl" style="width:280px"> <button onclick="saveCfg()">保存</button> <span id="cfgTip"></span></div>
-<div class="card"><b>卡密列表</b> <input id="q" placeholder="搜卡号/备注" style="width:200px" oninput="refresh()"> <button class="ghost" onclick="refresh()">刷新</button><div id="list"></div></div>
+<div class="kpis">
+<div class="kpi p1"><div class="n" id="kUsers">-</div><div class="l">今日使用人数</div></div>
+<div class="kpi p2"><div class="n" id="kParses">-</div><div class="l">今日使用人次</div></div>
+<div class="kpi p3"><div class="n" id="kAct">-</div><div class="l">今日新激活</div></div>
+<div class="kpi p4"><div class="n" id="kGen">-</div><div class="l">今日发卡数</div></div>
+<div class="kpi p5"><div class="n money" id="kRev">-</div><div class="l">今日营收（估算）</div></div>
+<div class="kpi p6"><div class="n" id="kCost">-</div><div class="l">今日成本</div></div>
+<div class="kpi p3"><div class="n money" id="kProfit">-</div><div class="l">今日净盈利（估算）</div></div>
+<div class="kpi p4"><div class="n" id="kRate">-</div><div class="l">今日成功率 / 平均耗时</div></div>
+</div>
+<details class="card" open><summary>💰 余额与成本</summary><div id="balBox" style="margin-top:10px">加载中…</div></details>
+<details class="card" open><summary>⚡ 缓存战绩（省钱系统）</summary><div id="cacheBox" style="margin-top:10px">加载中…</div></details>
+<details class="card"><summary>📈 近 7 天趋势</summary><div id="trendBox" style="margin-top:10px">加载中…</div></details>
+<details class="card" open><summary>🪪 卡密管理</summary>
+<p style="margin-top:10px"><b>生成卡密</b>　数量 <input id="n" type="number" value="5" style="width:70px"> 备注 <input id="note" style="width:200px" placeholder="如：买家昵称"> <button onclick="gen()">生成</button></p>
+<pre id="newKeys">（新卡出现在这里）</pre>
+<p><b>卡密列表</b>　<span class="small" id="cardMeta"></span> <input id="q" placeholder="搜卡号/备注" style="width:200px" oninput="refresh()"> <button class="ghost" onclick="refresh()">刷新</button></p>
+<div id="list"></div>
+</details>
+<details class="card"><summary>👥 买家成本榜（累计解析成本 Top 10）</summary><div id="topCostBox" style="margin-top:10px">加载中…</div></details>
+<details class="card"><summary>🔥 今日热门帖子</summary><div id="hotBox" style="margin-top:10px">加载中…</div></details>
+<details class="card"><summary>⚠️ 今日失败记录</summary><div id="failBox" style="margin-top:10px">加载中…</div></details>
+<details class="card"><summary>⚙️ 版本 / 更新 / 定价</summary>
+<p style="margin-top:10px">latestVer <input id="cfgVer" type="number" step="0.1" style="width:80px"> 更新说明 <input id="cfgNote" style="width:240px"> 更新链接 <input id="cfgUrl" style="width:240px"> 年卡售价 ¥ <input id="cfgPrice" type="number" step="0.1" style="width:80px"> <button onclick="saveCfg()">保存</button> <span id="cfgTip"></span></p>
+</details>
 </div>
 <script>
 async function api(p,o){const r=await fetch(p,Object.assign({headers:{'Content-Type':'application/json'}},o||{}));return r.json()}
-async function login(){const d=await api('/api/admin/login',{method:'POST',body:JSON.stringify({key:pw.value})});if(d.ok){loginBox.style.display='none';main.style.display='block';refresh();loadCfg()}else loginTip.textContent=d.error||'口令错误'}
-async function loadCfg(){const d=await api('/api/admin/app-config');if(d.ok&&d.config){cfgVer.value=d.config.latestVer||0;cfgNote.value=d.config.updateNote||'';cfgUrl.value=d.config.updateUrl||''}}
-async function saveCfg(){const d=await api('/api/admin/app-config',{method:'POST',body:JSON.stringify({latestVer:parseFloat(cfgVer.value)||0,updateNote:cfgNote.value,updateUrl:cfgUrl.value.trim()})});cfgTip.textContent=d.ok?'已保存 ✅':'保存失败'}
-async function gen(){const d=await api('/api/admin/generate',{method:'POST',body:JSON.stringify({count:+n.value,note:note.value})});if(d.ok){newKeys.textContent=d.keys.join('\\n');refresh()}else alert(d.error||'生成失败')}
 function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;')}
+function fy(n){return '¥'+(Math.round((+n||0)*100)/100).toFixed(2)}
+async function login(){const d=await api('/api/admin/login',{method:'POST',body:JSON.stringify({key:pw.value})});if(d.ok){loginBox.style.display='none';main.style.display='block';loadStats();refresh();loadCfg();setInterval(loadStats,30000)}else loginTip.textContent=d.error||'口令错误'}
+async function loadStats(){const d=await api('/api/admin/stats');if(!d.ok)return;const t=d.today;
+kUsers.textContent=t.users;kParses.textContent=t.parses;kAct.textContent=t.activations;kGen.textContent=t.generated;
+kRev.textContent=fy(t.revenue);kCost.textContent=fy(t.cost);kProfit.textContent=fy(t.profit);
+kRate.textContent=(t.successRate==null?'-':t.successRate+'%')+' / '+(t.avgMs==null?'-':(Math.round(t.avgMs/100)/10)+'s');
+updAt.textContent='更新于 '+new Date().toLocaleTimeString();
+const b=d.balance||{};
+if(b.ok){let warn=(d.runwayDays!=null&&d.runwayDays<3)?' <span class="warn">⚠️ 余额不足 3 天用量，请及时充值</span>':'';balBox.innerHTML='TikHub 余额 <b class="money" style="font-size:18px">'+fy(b.rmb)+'</b> <span class="small">($'+b.usd+(b.freeUsd!=null?'，免费额度 $'+b.freeUsd:'')+'，'+esc(String(b.at||'').slice(0,16).replace('T',' '))+' 拉取)</span><br>按近 7 天日均成本推算还能撑 <b>'+(d.runwayDays==null?'—':d.runwayDays+' 天')+'</b>'+warn+'<br><span class="small">今日已调 TikHub '+t.tikhubCalls+' 次 · 今日成本 '+fy(t.cost)+' · 累计成本 '+fy(d.totals.cost)+' · 累计营收（估算） '+fy(d.totals.revenue)+' · 累计净盈利（估算） '+fy((d.totals.revenue||0)-(d.totals.cost||0))+'</span>'}
+else balBox.innerHTML='TikHub 余额拉取失败：'+esc(b.error||'未知')+'<br><span class="small">今日已调 TikHub '+t.tikhubCalls+' 次 · 今日成本 '+fy(t.cost)+'</span>';
+cacheBox.innerHTML='今日命中 <b>'+t.cacheHits+'</b> 次 · 命中率 <b>'+(t.cacheRate==null?'-':t.cacheRate+'%')+'</b> · 今日省下 <b class="good">'+fy(t.cacheSaved)+'</b><br><span class="small">累计命中 '+d.totals.cacheHits+' 次 · 累计省下 '+fy(d.totals.cacheSaved)+' · 当前缓存帖子约 '+d.totals.cacheEntries+' 篇（永久存，7 天自动刷新）</span>';
+let mx=1;for(const s of d.series7)mx=Math.max(mx,s.parses);
+trendBox.innerHTML='<table><tr><th>日期</th><th>人次</th><th></th><th>新激活</th><th>成本</th><th>营收</th></tr>'+d.series7.map(function(s){return '<tr><td>'+s.date+'</td><td>'+s.parses+'</td><td style="width:40%"><span class="bar" style="width:'+Math.round(s.parses/mx*100)+'%"></span></td><td>'+s.activations+'</td><td>'+fy(s.cost)+'</td><td>'+fy(s.revenue)+'</td></tr>'}).join('')+'</table>';
+cardMeta.textContent='共 '+d.cards.total+' 张 · 已激活 '+d.cards.activated+' 张 · 未来 7 天到期 '+d.cards.expiring7+' 张';
+topCostBox.innerHTML=d.cards.topCost.length?('<table><tr><th>卡密</th><th>备注</th><th>累计成本</th><th>使用次数</th><th>最近使用</th></tr>'+d.cards.topCost.map(function(c){return '<tr><td>'+esc(c.key)+(c.shareSuspect?' ⚠️疑似分享':'')+'</td><td>'+esc(c.note||'')+'</td><td>'+fy(c.cost)+'</td><td>'+c.useCount+'</td><td>'+esc(String(c.lastUsedAt||'-').slice(0,16).replace('T',' '))+'</td></tr>'}).join('')+'</table>'):'暂无数据（部署后从新解析开始累计）';
+hotBox.innerHTML=d.hot.length?('<table><tr><th>帖子</th><th>今日被存</th></tr>'+d.hot.map(function(h){return '<tr><td>'+esc(h.title||h.id)+'</td><td>'+h.n+' 次</td></tr>'}).join('')+'</table>'):'今天还没有解析记录';
+failBox.innerHTML=t.failures.length?('<table><tr><th>时间</th><th>卡密</th><th>原因</th></tr>'+t.failures.map(function(f){return '<tr><td>'+esc(String(f.t).slice(11,19))+'</td><td>'+esc(f.card||'')+'</td><td>'+esc(f.err||'')+'</td></tr>'}).join('')+'</table>'):'今天没有失败记录 🎉';
+}
+async function loadCfg(){const d=await api('/api/admin/app-config');if(d.ok&&d.config){cfgVer.value=d.config.latestVer||0;cfgNote.value=d.config.updateNote||'';cfgUrl.value=d.config.updateUrl||'';cfgPrice.value=d.config.priceRmb||25.9}}
+async function saveCfg(){const d=await api('/api/admin/app-config',{method:'POST',body:JSON.stringify({latestVer:parseFloat(cfgVer.value)||0,updateNote:cfgNote.value,updateUrl:cfgUrl.value.trim(),priceRmb:parseFloat(cfgPrice.value)||25.9})});cfgTip.textContent=d.ok?'已保存 ✅':'保存失败'}
+async function gen(){const d=await api('/api/admin/generate',{method:'POST',body:JSON.stringify({count:+n.value,note:note.value})});if(d.ok){newKeys.textContent=d.keys.join('\\n');refresh();loadStats()}else alert(d.error||'生成失败')}
 async function refresh(){const d=await api('/api/admin/cards'+(q.value?'?q='+encodeURIComponent(q.value):''));if(!d.ok){list.innerHTML='未登录';return}
-list.innerHTML='<table><tr><th>卡密</th><th>备注</th><th>状态</th><th>激活</th><th>到期</th><th>剩余</th><th>次数</th><th>操作</th></tr>'+d.cards.map(function(c){var st=c.status==='revoked'?'已作废':(!c.activatedAt?'未激活':(c.daysLeft===0?'已过期':'使用中'))+(c.shareSuspect?' ⚠️疑似分享':'');return '<tr><td>'+esc(c.key)+'</td><td>'+esc(c.note||'')+'</td><td>'+st+'</td><td>'+esc(c.activatedAt||'-')+'</td><td>'+esc(c.expiresAt||'-')+'</td><td>'+(c.daysLeft==null?'-':c.daysLeft+'天')+'</td><td>'+(c.useCount||0)+'</td><td><button class="ghost" onclick="rev(\\''+c.key+'\\')">'+(c.status==='revoked'?'恢复':'作废')+'</button> '+(c.activatedAt&&c.deviceId?'<button class="ghost" onclick="unb(\\''+c.key+'\\')">解绑</button> ':'')+'<button class="ghost" onclick="del(\\''+c.key+'\\')">删除</button></td></tr>'}).join('')+'</table>'}
+list.innerHTML='<table><tr><th>卡密</th><th>备注</th><th>状态</th><th>激活</th><th>到期</th><th>剩余</th><th>次数</th><th>累计成本</th><th>操作</th></tr>'+d.cards.map(function(c){var st=c.status==='revoked'?'已作废':(!c.activatedAt?'未激活':(c.daysLeft===0?'已过期':'使用中'))+(c.shareSuspect?' ⚠️疑似分享':'');return '<tr><td>'+esc(c.key)+'</td><td>'+esc(c.note||'')+'</td><td>'+st+'</td><td>'+esc(c.activatedAt||'-')+'</td><td>'+esc(c.expiresAt||'-')+'</td><td>'+(c.daysLeft==null?'-':c.daysLeft+'天')+'</td><td>'+(c.useCount||0)+'</td><td>'+fy(c.costTotal||0)+'</td><td><button class="ghost" onclick="rev(\\''+c.key+'\\')">'+(c.status==='revoked'?'恢复':'作废')+'</button> '+(c.activatedAt&&c.deviceId?'<button class="ghost" onclick="unb(\\''+c.key+'\\')">解绑</button> ':'')+'<button class="ghost" onclick="del(\\''+c.key+'\\')">删除</button></td></tr>'}).join('')+'</table>'}
 async function rev(k){await api('/api/admin/revoke',{method:'POST',body:JSON.stringify({key:k})});refresh()}
 async function unb(k){if(!confirm('解绑这张卡的设备？解绑后买家可在任意设备重新激活，到期日不变。'))return;await api('/api/admin/unbind',{method:'POST',body:JSON.stringify({key:k})});refresh()}
 async function del(k){if(!confirm('永久删除这张卡？删了不能恢复。'))return;await api('/api/admin/delete',{method:'POST',body:JSON.stringify({key:k})});refresh()}
-</script></body></html>`;
+</script></body></html>`
+;
 
 const server = http.createServer(async (req, res) => {
   try {
@@ -691,6 +816,10 @@ const server = http.createServer(async (req, res) => {
         // 设备码由服务器生成并回传，快捷指令把它连同卡号存进 LU-XHS-license.txt，下次带回来即可
         card.deviceId = b.deviceId || genDeviceId();
         card.prevDeviceId = null; card.deviceRotatedAt = Date.now(); card.shareSuspect = false; card.lastCurrentIp = null;
+        const ab = dayBucket(dayKeyOf(Date.now())); ab.activations++;
+        const rev = Math.round(((data.appConfig && data.appConfig.priceRmb) || 25.9) * 100) / 100;
+        ab.revenue = Math.round((ab.revenue + rev) * 100) / 100;
+        data.totals.activations++; data.totals.revenue = Math.round((data.totals.revenue + rev) * 100) / 100;
       } else if (!card.deviceId) {
         // 卖家在后台解绑后重新绑定新设备：只换设备码，激活时间/到期日保持不变
         card.deviceId = b.deviceId || genDeviceId();
@@ -757,8 +886,10 @@ const server = http.createServer(async (req, res) => {
       const url = extractLink(body.url || body.text || '');
       if (!url) return json(res, 400, { ok: false, error: '没有找到链接' });
       if (!XHS_HOSTS.test(url)) return json(res, 422, { ok: false, error: '只支持小红书链接' });
+      const t0 = Date.now();
+      const ctx = { calls: [] };
       try {
-        const result = await parseNote(url);
+        const result = await parseNote(url, ctx);
         // v4.2 分组返回：指令销售版可直接取 groups，省掉本地分类循环（逻辑藏服务器）
         const groups42 = { images: [], video: null, videoOrigin: null, cover: null, live: [] };
         const imgByIdx42 = [];
@@ -780,8 +911,12 @@ const server = http.createServer(async (req, res) => {
           resp.expiresAt = body.__card.expiresAt;
           resp.expireDate = body.__card.expiresAt;
         }
+        recordParse({ ok: true, card: body.__card || null, cardKey: body.__card ? body.__card.key : '', tikhubCalls: ctx.calls.length, cost: callCost(ctx.calls), cached: !!result.cached, saved: result.cached ? (result.media.some(m => m.role === 'video' || m.role === 'video_origin') ? COST_IMAGE_CALL + COST_VIDEO_CALL : COST_IMAGE_CALL) : 0, ms: Date.now() - t0, noteId: result.noteId || null, title: result.text ? result.text.title : '' });
+        saveData(data);
         return json(res, 200, resp);
       } catch (e) {
+        recordParse({ ok: false, card: body.__card || null, cardKey: body.__card ? body.__card.key : '', tikhubCalls: ctx.calls.length, cost: callCost(ctx.calls), ms: Date.now() - t0, error: e && e.message });
+        saveData(data);
         return json(res, 422, { ok: false, error: '解析失败：' + (e && e.message) });
       }
     }
@@ -810,15 +945,30 @@ const server = http.createServer(async (req, res) => {
         if (req.method === 'GET') return json(res, 200, { ok: true, config: data.appConfig });
         if (req.method === 'POST') {
           const b = JSON.parse(await readBody(req) || '{}');
-          data.appConfig = { latestVer: Math.max(0, parseFloat(b.latestVer) || 0), updateNote: String(b.updateNote || '').slice(0, 1000), updateUrl: String(b.updateUrl || '').slice(0, 500) };
+          data.appConfig = { latestVer: Math.max(0, parseFloat(b.latestVer) || 0), updateNote: String(b.updateNote || '').slice(0, 1000), updateUrl: String(b.updateUrl || '').slice(0, 500), priceRmb: Math.max(0, parseFloat(b.priceRmb !== undefined ? b.priceRmb : data.appConfig.priceRmb) || 25.9) };
           saveData(data);
           return json(res, 200, { ok: true, config: data.appConfig });
         }
+      }
+      if (req.method === 'GET' && u.pathname === '/api/admin/stats') {
+        const todayKey = dayKeyOf(Date.now());
+        const tb = data.usage[todayKey] || { parses: 0, success: 0, fail: 0, users: {}, tikhubCalls: 0, cost: 0, cacheHits: 0, cacheSaved: 0, activations: 0, revenue: 0, generated: 0, msTotal: 0, failures: [], hot: {} };
+        const series = [];
+        for (let i = 6; i >= 0; i--) { const k = dayKeyOf(Date.now() - i * 86400000); const bb = data.usage[k] || {}; series.push({ date: k.slice(5), parses: bb.parses || 0, cost: bb.cost || 0, revenue: bb.revenue || 0, activations: bb.activations || 0 }); }
+        const bal = await tikhubBalance();
+        let cost7 = 0; for (const s of series) cost7 += s.cost || 0;
+        const avgDailyCost = cost7 / 7;
+        const runwayDays = bal.ok && avgDailyCost > 0 ? Math.floor(bal.rmb / avgDailyCost) : null;
+        const expiring7 = data.cards.filter(c => c.activatedAt && c.status !== 'revoked' && daysLeftOf(c) !== null && daysLeftOf(c) <= 7).length;
+        const topCost = data.cards.filter(c => (c.costTotal || 0) > 0).sort((a, b) => (b.costTotal || 0) - (a.costTotal || 0)).slice(0, 10).map(c => ({ key: c.key, note: c.note || '', cost: c.costTotal, useCount: c.useCount || 0, lastUsedAt: c.lastUsedAt || null, shareSuspect: !!c.shareSuspect }));
+        const hot = Object.entries(tb.hot || {}).map(([id, v]) => ({ id, n: v.n, title: v.title || '' })).sort((a, b) => b.n - a.n).slice(0, 10);
+        return json(res, 200, { ok: true, today: { date: todayKey, users: Object.keys(tb.users || {}).length, parses: tb.parses || 0, success: tb.success || 0, fail: tb.fail || 0, successRate: tb.parses ? Math.round(tb.success / tb.parses * 1000) / 10 : null, avgMs: tb.success ? Math.round(tb.msTotal / tb.success) : null, tikhubCalls: tb.tikhubCalls || 0, cost: tb.cost || 0, cacheHits: tb.cacheHits || 0, cacheSaved: tb.cacheSaved || 0, cacheRate: tb.parses ? Math.round(tb.cacheHits / tb.parses * 1000) / 10 : null, activations: tb.activations || 0, generated: tb.generated || 0, revenue: tb.revenue || 0, profit: Math.round(((tb.revenue || 0) - (tb.cost || 0)) * 100) / 100, failures: tb.failures || [] }, totals: data.totals, series7: series, balance: bal, runwayDays, cards: { total: data.cards.length, activated: data.cards.filter(c => c.activatedAt).length, expiring7, topCost }, hot, priceRmb: (data.appConfig && data.appConfig.priceRmb) || 25.9 });
       }
       const b = JSON.parse(await readBody(req) || '{}');
       if (u.pathname === '/api/admin/generate') {
         const keys = []; const n = Math.min(200, Math.max(1, +b.count || 1));
         for (let i = 0; i < n; i++) { const key = genKey(); data.cards.push({ key, note: String(b.note || '').slice(0, 200), createdAt: new Date().toISOString(), activatedAt: null, expiresAt: null, deviceId: null, prevDeviceId: null, deviceRotatedAt: 0, shareSuspect: false, lastCurrentIp: null, status: 'active', useCount: 0, lastUsedAt: null }); keys.push(key); }
+        { const gb = dayBucket(dayKeyOf(Date.now())); gb.generated += keys.length; data.totals.generated += keys.length; }
         saveData(data); return json(res, 200, { ok: true, keys });
       }
       if (u.pathname === '/api/admin/revoke') { const c = findCard(b.key); if (c) { c.status = c.status === 'revoked' ? 'active' : 'revoked'; saveData(data); } return json(res, 200, { ok: true }); }
