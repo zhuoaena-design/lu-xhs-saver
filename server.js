@@ -10,6 +10,11 @@
 //     没有再调视频详情接口，且全程打日志，不再静默失败。
 //  3) 实况图 v1 走 TikHub 拿不到动态流 —— v2 改为双路线合并：页面路线 + TikHub 路线都跑，
 //     图片按 fileId 取并集（页面路线的实况配对保留），视频取两条路线里画质最高的一档。
+// v4.4 改动：①解析缓存（按 noteId 存 Redis 独立 key 'lu-xhs-saver:cache:<id>'，无 Redis 时内存兜底；
+//    永久保存但 7 天自动刷新——命中时跳过 TikHub 付费调用，页面免费抓取仍会发生（短链需它换 noteId）；
+//    XHS_CACHE_OFF=1 可关）；②评论抽取（页面路线从 __INITIAL_STATE__ 里按形状找评论数组，含楼中楼，
+//    按点赞降序取前 20，评论图一律 originUrl 原图）；③笔记元数据 meta（发布时间/点赞/收藏/评论/分享数，
+//    双路线 tolerant 抽取，合并时 TikHub 非空优先）。
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
@@ -273,6 +278,105 @@ function normImage(orig, src) {
   return item;
 }
 
+
+// ---------- v4.4：计数归一 / 日期 / 元数据 / 评论抽取 / 解析缓存 ----------
+function numVal(v) {
+  if (v === null || v === undefined || v === '') return null;
+  if (typeof v === 'number') return Number.isFinite(v) ? Math.round(v) : null;
+  const s = String(v).trim().replace(/,/g, '');
+  const m = s.match(/^([\d.]+)\s*(万|亿)?$/);
+  if (!m) { const n = Number(s); return Number.isFinite(n) ? Math.round(n) : null; }
+  let n = parseFloat(m[1]);
+  if (m[2] === '万') n *= 1e4; else if (m[2] === '亿') n *= 1e8;
+  return Number.isFinite(n) ? Math.round(n) : null;
+}
+function fmtDate(t) {
+  let ms = Number(t);
+  if (!Number.isFinite(ms) || ms <= 0) return null;
+  if (ms < 1e12) ms *= 1000;
+  try { return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(ms)); } catch { return null; }
+}
+function extractMetaFrom(note) {
+  if (!note || typeof note !== 'object') return null;
+  const ii = note.interactInfo || note.interact_info || {};
+  const pick = (...vals) => { for (const v of vals) { if (v !== undefined && v !== null && v !== '') return v; } return null; };
+  const meta = {
+    publishedAt: fmtDate(pick(note.time, note.createTime, note.create_time, note.publishTime)),
+    likes: numVal(pick(ii.likedCount, ii.liked_count, note.likedCount, note.liked_count)),
+    collects: numVal(pick(ii.collectedCount, ii.collected_count, note.collectedCount, note.collected_count)),
+    comments: numVal(pick(ii.commentCount, ii.comment_count, note.commentCount, note.comments_count, note.comment_count)),
+    shares: numVal(pick(ii.shareCount, ii.share_count, note.shareCount, note.share_count)),
+  };
+  return Object.values(meta).some((v) => v !== null) ? meta : null;
+}
+// 评论在页面状态里的位置不稳定（noteDetailMap 条目旁的 comments.list），按形状找：
+// 元素带字符串 content 且带 likeCount/pictures/subComments 之一的数组里最大的那个。
+function extractComments(state) {
+  let best = null;
+  (function walk(node, depth) {
+    if (depth > 22 || !node || typeof node !== 'object') return;
+    if (Array.isArray(node) && node.length && node[0] && typeof node[0] === 'object' && typeof node[0].content === 'string' && ('likeCount' in node[0] || 'pictures' in node[0] || 'subComments' in node[0])) {
+      if (!best || node.length > best.length) best = node;
+      return;
+    }
+    for (const v of Object.values(node)) walk(v, depth + 1);
+  })(state, 0);
+  if (!best) return [];
+  const out = [];
+  const seen = new Set();
+  const push = (c) => {
+    if (!c || typeof c !== 'object') return;
+    const id = String(c.id || '');
+    if (id && seen.has(id)) return;
+    if (id) seen.add(id);
+    const content = typeof c.content === 'string' ? c.content.trim().slice(0, 2000) : '';
+    const images = [];
+    if (Array.isArray(c.pictures)) for (const p of c.pictures) {
+      if (!p) continue;
+      let u = String(p.originUrl || p.origin_url || (p.url ? String(p.url).split('?')[0] : '') || '');
+      if (u.startsWith('http://')) u = 'https://' + u.slice(7);
+      if (u) images.push(u);
+    }
+    if (!content && !images.length) return;
+    const user = c.userInfo || c.user || {};
+    out.push({
+      author: String(user.nickname || user.nickName || ''),
+      content,
+      likes: numVal(c.likeCount !== undefined ? c.likeCount : (c.like_count !== undefined ? c.like_count : c.likeViewCount)) || 0,
+      ip: String(c.ipLocation || c.ip_location || ''),
+      images,
+    });
+  };
+  for (const c of best) { push(c); if (Array.isArray(c.subComments)) for (const s of c.subComments) push(s); }
+  out.sort((a, b) => b.likes - a.likes);
+  return out.slice(0, 20);
+}
+// 解析缓存：永久存 + 7 天刷新。存的是合并后的完整结果（media/text/stats/meta/comments）。
+const CACHE_TTL_MS = 7 * 24 * 3600 * 1000;
+const CACHE_OFF = process.env.XHS_CACHE_OFF === '1';
+const memCache = new Map();
+async function cacheGet(id) {
+  if (CACHE_OFF || !id) return null;
+  try {
+    let raw = null;
+    if (USE_REDIS && redisReady) raw = await redisCmd(['GET', 'lu-xhs-saver:cache:' + id]);
+    else if (memCache.has(id)) raw = memCache.get(id);
+    if (!raw) return null;
+    const e = JSON.parse(raw);
+    if (!e || !e.t || !e.result || Date.now() - e.t > CACHE_TTL_MS) return null;
+    return e.result;
+  } catch { return null; }
+}
+async function cacheSet(id, result) {
+  if (CACHE_OFF || !id || !result || !Array.isArray(result.media) || !result.media.length) return;
+  const raw = JSON.stringify({ t: Date.now(), result });
+  try {
+    if (USE_REDIS && redisReady) await redisCmd(['SET', 'lu-xhs-saver:cache:' + id, raw]);
+    else memCache.set(id, raw);
+  } catch {}
+}
+function noteIdFromUrl(s) { const m = String(s || '').match(/(?:discovery\/item|explore)\/([0-9a-f]{16,32})/i); return m ? m[1] : null; }
+
 // ---------- TikHub 路线 ----------
 async function tikhub(p) {
   const r = await fetch(TIKHUB_BASE + p, { headers: { 'Authorization': 'Bearer ' + TIKHUB_KEY, 'Accept': 'application/json' } });
@@ -331,6 +435,8 @@ async function parseViaTikhub(url) {
     images,
     video,
     videoOrigin,
+    meta: extractMetaFrom(note),
+    noteId: String(note.note_id || note.id || '') || null,
     text: makeText({
       title: typeof note.title === 'string' ? note.title : '',
       body: typeof note.desc === 'string' ? note.desc : '',
@@ -364,6 +470,7 @@ function findNote(state) {
 async function parseViaPage(url) {
   const r = await fetch(url, { headers: { 'User-Agent': UA, 'Accept': 'text/html' } });
   if (!r.ok) throw new Error('笔记页 HTTP ' + r.status);
+  const finalUrl = r.url || url;
   const html = await r.text();
   const state = extractState(html);
   if (!state) throw new Error('页面数据解析失败');
@@ -402,6 +509,9 @@ async function parseViaPage(url) {
     images,
     video,
     videoOrigin,
+    meta: extractMetaFrom(note),
+    comments: extractComments(state),
+    noteId: noteIdFromUrl(finalUrl) || String(note.noteId || note.id || '') || null,
     text: makeText({
       title: typeof note.title === 'string' ? note.title : '',
       body: typeof note.desc === 'string' ? note.desc : '',
@@ -480,6 +590,12 @@ function mergeResults(page, tik, url) {
     }
   });
 
+  const metaMerged = {};
+  for (const k of ['publishedAt', 'likes', 'collects', 'comments', 'shares']) {
+    const tv = tik && tik.meta ? tik.meta[k] : null;
+    const pv = page && page.meta ? page.meta[k] : null;
+    metaMerged[k] = (tv !== null && tv !== undefined && tv !== '') ? tv : (pv !== undefined ? pv : null);
+  }
   return {
     media,
     text,
@@ -488,19 +604,34 @@ function mergeResults(page, tik, url) {
       videos: media.filter((m) => m.type === 'video' && m.role !== 'live_video').length,
       livePairs,
     },
+    meta: Object.values(metaMerged).some((v) => v !== null) ? metaMerged : null,
+    comments: (page && page.comments) || [],
   };
 }
 
 async function parseNote(url) {
+  // v4.4 缓存：长链直接按 noteId 查；短链先走免费页面路线拿到 noteId 再查——命中就跳过 TikHub 付费调用
+  let noteId = noteIdFromUrl(url);
+  if (noteId) {
+    const c = await cacheGet(noteId);
+    if (c) { console.log('[xhs] cache hit ' + noteId); return Object.assign({}, c, { cached: true }); }
+  }
   let page = null, tik = null, lastErr = null;
   try { page = await parseViaPage(url); } catch (e) { lastErr = e; console.log('[xhs] route=page failed: ' + (e && e.message)); }
+  if (page && page.noteId) noteId = page.noteId;
+  if (noteId) {
+    const c = await cacheGet(noteId);
+    if (c) { console.log('[xhs] cache hit ' + noteId); return Object.assign({}, c, { cached: true }); }
+  }
   if (TIKHUB_KEY) {
     try { tik = await parseViaTikhub(url); } catch (e) { lastErr = e; console.log('[xhs] route=tikhub failed: ' + (e && e.message)); }
   }
+  if (tik && tik.noteId && !noteId) noteId = tik.noteId;
   if (!page && !tik) throw lastErr || new Error('解析失败');
   const merged = mergeResults(page, tik, url);
   if (!merged.media.length) throw new Error('没有解析到任何媒体');
-  console.log('[xhs] merged images=' + merged.stats.images + ' videos=' + merged.stats.videos + ' livePairs=' + merged.stats.livePairs);
+  console.log('[xhs] merged images=' + merged.stats.images + ' videos=' + merged.stats.videos + ' livePairs=' + merged.stats.livePairs + ' comments=' + (merged.comments ? merged.comments.length : 0));
+  if (noteId) cacheSet(noteId, merged).catch(() => {});
   return merged;
 }
 
@@ -640,7 +771,7 @@ const server = http.createServer(async (req, res) => {
           else if (m.role === 'video_origin') groups42.videoOrigin = m.url;
           else if (m.role === 'live_video') groups42.live.push({ image: imgByIdx42[m.livePair] || null, video: m.url });
         }
-        const resp = { ok: true, platform: 'xiaohongshu', media: result.media, groups: groups42, text: result.text, stats: result.stats };
+        const resp = { ok: true, platform: 'xiaohongshu', media: result.media, groups: groups42, text: result.text, stats: result.stats, meta: result.meta || null, comments: result.comments || [], cached: !!result.cached };
         if (body.__card) {
           body.__card.useCount++;
           body.__card.lastUsedAt = new Date().toISOString();
