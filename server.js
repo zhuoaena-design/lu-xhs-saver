@@ -322,9 +322,15 @@ async function parseViaTikhub(url) {
     }
   }
 
+  let videoOrigin = null;
+  const tcons = (note.video && note.video.consumer) || (note.video_info_v2 && note.video_info_v2.consumer) || null;
+  const tokey = tcons && (tcons.originVideoKey || tcons.origin_video_key);
+  if (typeof tokey === 'string' && tokey) videoOrigin = { url: 'https://sns-video-zl.xhscdn.com/' + tokey };
+
   return {
     images,
     video,
+    videoOrigin,
     text: makeText({
       title: typeof note.title === 'string' ? note.title : '',
       body: typeof note.desc === 'string' ? note.desc : '',
@@ -379,12 +385,23 @@ async function parseViaPage(url) {
     const best = bestStream(streams);
     if (best) video = streamDims(best);
   }
-  console.log('[xhs] route=page type=' + String(note.type || '') + ' images=' + images.length + ' live=' + images.filter((i) => i.liveStream).length + ' hasVideo=' + !!video);
+  // v4.3 原画：作者上传的原始视频（consumer.originVideoKey），CDN 直链可取，画质高于所有转码档
+  let videoOrigin = null;
+  const okey = note.video && note.video.consumer && note.video.consumer.originVideoKey;
+  if (typeof okey === 'string' && okey) {
+    videoOrigin = { url: 'https://sns-video-zl.xhscdn.com/' + okey };
+    try {
+      const mv2 = typeof note.video.mediaV2 === 'string' ? JSON.parse(note.video.mediaV2) : note.video.mediaV2;
+      if (mv2 && mv2.video && mv2.video.width) { videoOrigin.w = Number(mv2.video.width) || undefined; videoOrigin.h = Number(mv2.video.height) || undefined; }
+    } catch {}
+  }
+  console.log('[xhs] route=page type=' + String(note.type || '') + ' images=' + images.length + ' live=' + images.filter((i) => i.liveStream).length + ' hasVideo=' + !!video + ' hasOrigin=' + !!videoOrigin);
 
   const user = note.user || {};
   return {
     images,
     video,
+    videoOrigin,
     text: makeText({
       title: typeof note.title === 'string' ? note.title : '',
       body: typeof note.desc === 'string' ? note.desc : '',
@@ -432,11 +449,18 @@ function mergeResults(page, tik, url) {
     author: pick(tik && tik.text.author, page && page.text.author),
   }, url);
 
+  const videoOrigin = (page && page.videoOrigin) || (tik && tik.videoOrigin) || null;
   const media = [];
   if (video) {
     const v = { url: video.url, type: 'video', role: 'video' };
     if (video.w) v.w = video.w;
     if (video.h) v.h = video.h;
+    media.push(v);
+  }
+  if (videoOrigin) {
+    const v = { url: videoOrigin.url, type: 'video', role: 'video_origin' };
+    if (videoOrigin.w) v.w = videoOrigin.w;
+    if (videoOrigin.h) v.h = videoOrigin.h;
     media.push(v);
   }
   let livePairs = 0;
@@ -591,12 +615,32 @@ const server = http.createServer(async (req, res) => {
         touchCardMeta(v.card, { ip: clientIpOf(req), model: typeof body.model === 'string' ? body.model : '', os: typeof body.os === 'string' ? body.os : '' });
         body.__card = v.card;
       }
+      // v4.2 服务器端版本硬验：后台 latestVer>1 后，低版本/无版本客户端在解析层直接拒绝（本地删弹窗也没用）
+      const latestVer42 = (data.appConfig && data.appConfig.latestVer) || 0;
+      if (!FREE_TEST && latestVer42 > 1) {
+        const ver42 = parseFloat(body.ver);
+        if (!(ver42 >= latestVer42)) {
+          return json(res, 426, { ok: false, error: '版本过旧，请更新后使用', latestVer: latestVer42, updateNote: (data.appConfig && data.appConfig.updateNote) || '', updateUrl: (data.appConfig && data.appConfig.updateUrl) || '', updateCode: await currentUpdateCode() });
+        }
+      }
       const url = extractLink(body.url || body.text || '');
       if (!url) return json(res, 400, { ok: false, error: '没有找到链接' });
       if (!XHS_HOSTS.test(url)) return json(res, 422, { ok: false, error: '只支持小红书链接' });
       try {
         const result = await parseNote(url);
-        const resp = { ok: true, platform: 'xiaohongshu', media: result.media, text: result.text, stats: result.stats };
+        // v4.2 分组返回：指令销售版可直接取 groups，省掉本地分类循环（逻辑藏服务器）
+        const groups42 = { images: [], video: null, videoOrigin: null, cover: null, live: [] };
+        const imgByIdx42 = [];
+        for (const m of result.media) {
+          if (m.type === 'image') {
+            imgByIdx42.push(m.url);
+            if (m.role === 'cover') { if (!groups42.cover) groups42.cover = m.url; }
+            else groups42.images.push(m.url);
+          } else if (m.role === 'video') groups42.video = m.url;
+          else if (m.role === 'video_origin') groups42.videoOrigin = m.url;
+          else if (m.role === 'live_video') groups42.live.push({ image: imgByIdx42[m.livePair] || null, video: m.url });
+        }
+        const resp = { ok: true, platform: 'xiaohongshu', media: result.media, groups: groups42, text: result.text, stats: result.stats };
         if (body.__card) {
           body.__card.useCount++;
           body.__card.lastUsedAt = new Date().toISOString();
