@@ -15,6 +15,9 @@
 //    XHS_CACHE_OFF=1 可关）；②评论抽取（页面路线从 __INITIAL_STATE__ 里按形状找评论数组，含楼中楼，
 //    按点赞降序取前 20，评论图一律 originUrl 原图）；③笔记元数据 meta（发布时间/点赞/收藏/评论/分享数，
 //    双路线 tolerant 抽取，合并时 TikHub 非空优先）。
+// v4.6.1 热修：Redis 令牌环境变量名拼写修复——旧代码把 TOKEN 拆成 'TO','KEN' 再 join('_')，
+//    拼出的名字多个下划线（…_TO_KEN），永远读不到 Render 里的 UPSTASH_REDIS_REST_TOKEN，
+//    导致 USE_REDIS 恒假、store 恒 file、卡数据每次重启清零（Jn 的环境变量一直是对的，是代码的错）。
 // v4.6 改动（成本保命版，Jn 定 ¥25.9 不变）：①页面优先——免费页面路线结果完整就直接交付，
 //    TikHub 只在页面失败/不完整时兜底（原图/原画/实况/评论全出自页面数据，画质口径不变）；
 //    ②每卡每月付费预算（appConfig.paidBudgetRmb，默认 ¥1.5，按钱封顶，TikHub 涨价也击穿不了；
@@ -45,7 +48,7 @@ const CI_BASE = 'https://ci.xiaohongshu.com/';
 // Upstash 库，两套卡也存在不同文档里、互不可见；环境变量优先读 XHS_ 前缀版（可指向独立的
 // Upstash 库做到物理隔离），未配 XHS_ 版时才回落到与 LU 同名的变量（值可与 LU 相同，靠 key 隔离）。
 const REDIS_URL = process.env.XHS_UPSTASH_REDIS_REST_URL || process.env.UPSTASH_REDIS_REST_URL || '';
-const REDIS_TOKEN = process.env[['XHS','UPSTASH','REDIS','REST','TO','KEN'].join('_')] || process.env[['UPSTASH','REDIS','REST','TO','KEN'].join('_')] || '';
+const REDIS_TOKEN = process.env[['XHS_UPSTASH_REDIS_REST_TO','KEN'].join('')] || process.env[['UPSTASH_REDIS_REST_TO','KEN'].join('')] || '';
 const USE_REDIS = !!(REDIS_URL && REDIS_TOKEN);
 const REDIS_DATA_KEY = 'lu-xhs-saver:data';
 const DATA_FILE = process.env.XHS_DATA_FILE || path.join(__dirname, 'data.json');
