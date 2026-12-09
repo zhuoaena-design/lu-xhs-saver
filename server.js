@@ -15,6 +15,17 @@
 //    XHS_CACHE_OFF=1 可关）；②评论抽取（页面路线从 __INITIAL_STATE__ 里按形状找评论数组，含楼中楼，
 //    按点赞降序取前 20，评论图一律 originUrl 原图）；③笔记元数据 meta（发布时间/点赞/收藏/评论/分享数，
 //    双路线 tolerant 抽取，合并时 TikHub 非空优先）。
+// v4.8 改动：①购买页 /buy（其他平台上架用，与 LU 同款流程）：买家填联系方式下单得系统订单号 →
+//    订单页显示微信/支付宝收款码（后台「💰 购买设置」上传，PayPal 链接可选）→ 买家付款点
+//    「我已付款」→ Server酱推送 Jn → 后台「🛍️ 购买订单」一键发卡 → 卡出现在买家订单页。
+//    与 /claim 分工：小红书店内订单走 claim（平台订单号），其他平台走 buy（系统订单号）。
+//    ②解析缓存修复（2026-12-09 手机验收事故）：cacheGet 旧版只验时间不验内容，一份空结果
+//    被缓存后 7 天内同笔记解析全回空成功——改：读缓存验内容（media 非空且文案有标题或正文），
+//    缓存 key 换 v2 命名空间一次性作废旧缓存；findNote 收紧（空壳页不再当成功）；
+//    parseViaPage 全空时抛错；handler 层再加一道空结果断言（落失败列表，不再静默空成功）；
+//    tikhub 预算默认值 0 → 1.5（配置缺失时不至于静默关停全部付费兜底）。
+// v4.7.1 改动：后台时间显示统一转北京时间——createdAt/activatedAt/expiresAt 存的是 UTC ISO，
+//    旧渲染直接切片显示导致后台时间比实际慢 8 小时（Jn 指出）；新增 fmtT() 展示层 +8h 转换。
 // v4.7 改动：小红书取卡系统（核对后发卡，Jn 定稿、与 LU 同款）：固定发货链接指向 /claim，
 //    买家提交订单号+联系方式生成待核对申请（可选 Server酱推送，env XHS_PUSH_KEY）；Jn 在千帆
 //    核对已付款后于后台「🎫 小红书取卡」一键发卡——卡在这一刻才现生成并绑定订单号，无预生成
@@ -104,6 +115,8 @@ function normalizeData() {
   if (data.appConfig.dailyCap === undefined) data.appConfig.dailyCap = 200;
   if (data.appConfig.shortcutUrl === undefined) data.appConfig.shortcutUrl = '';
   if (!Array.isArray(data.claims)) data.claims = [];
+  if (!Array.isArray(data.orders)) data.orders = [];
+  if (!data.buyConfig || typeof data.buyConfig !== 'object') data.buyConfig = { wechatQr: '', alipayQr: '', paypalLink: '' };
   if (!data.usage || typeof data.usage !== 'object') data.usage = {};
   if (!data.totals || typeof data.totals !== 'object') data.totals = { parses: 0, success: 0, fail: 0, cost: 0, cacheHits: 0, cacheSaved: 0, activations: 0, revenue: 0, generated: 0, cacheEntries: 0, msTotal: 0 };
   // 更新口令的本地轮换密钥（LU 的口令由更新中心发布；本产品更新中心条目未建，先用同一 30 分钟轮换规则本地生成）
@@ -264,7 +277,7 @@ function readBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
-    req.on('data', (c) => { size += c.length; if (size > 1024 * 1024) { reject(new Error('body too large')); req.destroy(); return; } chunks.push(c); });
+    req.on('data', (c) => { size += c.length; if (size > 4 * 1024 * 1024) { reject(new Error('body too large')); req.destroy(); return; } chunks.push(c); });
     req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
     req.on('error', reject);
   });
@@ -451,12 +464,15 @@ async function cacheGet(id) {
   if (CACHE_OFF || !id) return null;
   try {
     let raw = null;
-    if (USE_REDIS && redisReady) raw = await redisCmd(['GET', 'lu-xhs-saver:cache:' + id]);
+    if (USE_REDIS && redisReady) raw = await redisCmd(['GET', 'lu-xhs-saver:cache:v2:' + id]);
     else if (memCache.has(id)) raw = memCache.get(id);
     if (!raw) return null;
     const e = JSON.parse(raw);
     if (!e || !e.t || !e.result || Date.now() - e.t > CACHE_TTL_MS) return null;
-    return e.result;
+    // v4.8：读缓存验内容——空结果（无媒体、或文案标题正文全空）一律当未命中，重新现算并覆盖
+    const r = e.result;
+    if (!Array.isArray(r.media) || !r.media.length || !r.text || (!r.text.title && !r.text.body)) return null;
+    return r;
   } catch { return null; }
 }
 async function cacheSet(id, result) {
@@ -464,7 +480,7 @@ async function cacheSet(id, result) {
   const raw = JSON.stringify({ t: Date.now(), result });
   try { if (data.totals) data.totals.cacheEntries = (data.totals.cacheEntries || 0) + 1; } catch {}
   try {
-    if (USE_REDIS && redisReady) await redisCmd(['SET', 'lu-xhs-saver:cache:' + id, raw]);
+    if (USE_REDIS && redisReady) await redisCmd(['SET', 'lu-xhs-saver:cache:v2:' + id, raw]);
     else memCache.set(id, raw);
   } catch {}
 }
@@ -476,7 +492,7 @@ async function tikhub(p, ctx) {
   const callCostYuan = String(p).includes('get_video_note_detail') ? COST_VIDEO_CALL : COST_IMAGE_CALL;
   if (ctx && ctx.card && !FREE_TEST) {
     rollCardMonth(ctx.card);
-    const budget = Number((data.appConfig && data.appConfig.paidBudgetRmb) || 0);
+    const budget = Number((data.appConfig && data.appConfig.paidBudgetRmb) || 1.5);
     if (ctx.card.paidSpent + callCostYuan > budget + 1e-9) { ctx.budgetBlocked = true; return null; }
     ctx.card.paidSpent = Math.round((ctx.card.paidSpent + callCostYuan) * 1000) / 1000;
   }
@@ -563,7 +579,7 @@ function findNote(state) {
   let found = null;
   (function walk(node, depth) {
     if (found || depth > 14 || !node || typeof node !== 'object') return;
-    if (!Array.isArray(node) && Array.isArray(node.imageList) && ('desc' in node || 'title' in node)) { found = node; return; }
+    if (!Array.isArray(node) && Array.isArray(node.imageList) && (node.imageList.length > 0 || node.video) && (node.desc || node.title)) { found = node; return; }
     for (const v of Object.values(node)) walk(v, depth + 1);
   })(state, 0);
   return found;
@@ -605,6 +621,8 @@ async function parseViaPage(url) {
     } catch {}
   }
   console.log('[xhs] route=page type=' + String(note.type || '') + ' images=' + images.length + ' live=' + images.filter((i) => i.liveStream).length + ' hasVideo=' + !!video + ' hasOrigin=' + !!videoOrigin);
+  // v4.8：全空 = 抓到的是空壳/风控页，当失败处理（触发 TikHub 兜底），不再当成功往下走
+  if (!images.length && !video && !videoOrigin && !note.title && !note.desc) throw new Error('页面里没有找到笔记内容');
 
   const user = note.user || {};
   return {
@@ -838,6 +856,140 @@ async function go(){
 </script>
 </body></html>`;
 
+// ---------- v4.8 购买页（其他平台上架用；小红书店内订单走 /claim） ----------
+function genOrderNo() {
+  const day = dayKeyOf(Date.now()).replace(/-/g, '');
+  for (let i = 0; i < 20; i++) {
+    const no = 'XHS' + day + '-' + String(Math.floor(1000 + Math.random() * 9000));
+    if (!data.orders.some((o) => o.orderNo === no)) return no;
+  }
+  return 'XHS' + day + '-' + crypto.randomBytes(3).toString('hex').toUpperCase();
+}
+function buyPayable() { const bc = data.buyConfig || {}; return !!(bc.wechatQr || bc.alipayQr || bc.paypalLink); }
+const BUY_HTML = `<!doctype html>
+<html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LU小红书保存助手 · 购买年卡</title>
+<style>
+body{font-family:-apple-system,system-ui,sans-serif;margin:0;padding:22px;color:#20222a;background:linear-gradient(135deg,#FFF6EC,#FDEFF6,#EEF6FF);min-height:100vh}
+.wrap{max-width:520px;margin:0 auto}
+.card{background:rgba(255,255,255,.9);border:1px solid #f3e4d3;border-radius:16px;padding:20px;margin:14px 0;box-shadow:0 8px 24px rgba(255,153,201,.14)}
+h1{font-size:21px;margin:0 0 6px}
+h2{font-size:16px;margin:0 0 10px}
+.sub{color:#8a8f98;font-size:13px;line-height:1.7}
+.price{font-size:34px;font-weight:800;color:#E53917}
+.price small{font-size:14px;color:#8a8f98;font-weight:400}
+.feat{font-size:14px;line-height:2;padding-left:18px;margin:6px 0}
+input{font-size:15px;padding:10px 12px;border:1px solid #e5ddd2;border-radius:10px;width:100%;box-sizing:border-box;margin:6px 0 12px;background:#fff}
+button{background:#20222a;color:#fff;cursor:pointer;border:none;padding:11px 18px;border-radius:10px;font-size:15px;width:100%}
+button.ghost{background:#fff;color:#20222a;border:1px solid #e5ddd2}
+.key{font-size:22px;font-weight:700;letter-spacing:1px;text-align:center;padding:14px;background:#FFF6EC;border-radius:12px;margin:10px 0;word-break:break-all}
+.ok{color:#0A6635}.warn{color:#E53917}
+.small{font-size:12px;color:#8a8f98;line-height:1.7}
+.qr{text-align:center}
+.qr img{width:210px;height:210px;object-fit:contain;border:1px solid #f3e4d3;border-radius:12px;background:#fff}
+.step{display:flex;gap:10px;margin:8px 0;font-size:14px;line-height:1.6}
+.step b{background:#FFD3E6;border-radius:50%;width:22px;height:22px;text-align:center;line-height:22px;flex:none;font-size:13px}
+</style></head>
+<body><div class="wrap">
+<div class="card">
+<h1>📕 LU小红书保存助手</h1>
+<p class="sub">小红书笔记保存快捷指令：图片、视频、实况、文案，一键存到手机。</p>
+<p class="price">¥<span id="price">25.9</span> <small>/ 年卡 · 激活起 365 天</small></p>
+<ul class="feat">
+<li>📸 图片保存作者原图（上传 PNG 就是 PNG 原文件）</li>
+<li>🎬 视频可存原画（作者原始文件），也有高清版可选</li>
+<li>◎ 实况照片动态效果（配合免费的 LU Moment App）</li>
+<li>🌸 一键全存 · 💾 存到文件 · 💬 热门评论</li>
+<li>📥 备份到备忘录 · 🎧 提取音频 · 📋 复制文案</li>
+</ul>
+</div>
+<div class="card">
+<h2>🛒 购买年卡</h2>
+<div class="step"><b>1</b><span>填联系方式下单，记住你的订单号</span></div>
+<div class="step"><b>2</b><span>在订单页扫码付款，点「我已付款」</span></div>
+<div class="step"><b>3</b><span>系统核对后自动发卡，回本页凭订单号 + 联系方式取卡，复制卡密运行快捷指令即可激活</span></div>
+<input id="contact" placeholder="联系方式（微信号 / 手机号 / 邮箱，取卡时要对上）">
+<button id="orderBtn">下单 · ¥<span id="price2">25.9</span></button>
+<p class="small">下单后请在订单页完成付款；未付款的订单不会发卡。</p>
+</div>
+<div class="card" id="orderCard" style="display:none">
+<h2>🧾 我的订单</h2>
+<div id="orderOut" class="small">加载中…</div>
+</div>
+<div class="card">
+<h2>🔍 查询订单 / 取卡</h2>
+<input id="qOrderNo" placeholder="订单号（如 XHS20261209-1234）">
+<input id="qContact" placeholder="下单时填的联系方式">
+<button class="ghost" id="queryBtn">查询</button>
+</div>
+<div class="card">
+<h2>❓ 常见问题</h2>
+<p class="small"><b>多久能拿到卡密？</b>付款后系统核对，一般 5 分钟内发到订单页；高峰期可能较慢，稍后回本页查询即可，请勿重复下单。<br>
+<b>卡密怎么用？</b>复制卡密后运行快捷指令会自动识别激活；也可以运行时在弹窗里粘贴。激活起 365 天有效，一人一卡。<br>
+<b>换手机了怎么办？</b>联系卖家解绑后，在新手机上重新激活即可，到期日不变。<br>
+<b>支持哪些内容？</b>小红书图文、视频、实况笔记都可以保存；图片为作者原文件，视频有原画时可选原画。</p>
+</div>
+</div>
+<script>
+var curOrder='',curContact='',pollTimer=null;
+function $(id){return document.getElementById(id)}
+function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;')}
+async function api(p,b){const r=await fetch(p,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})});return r.json()}
+function copyText(t){if(navigator.clipboard)navigator.clipboard.writeText(t)}
+async function loadInfo(){try{const r=await fetch('/api/buy/info');const d=await r.json();if(d.ok){$('price').textContent=d.price;$('price2').textContent=d.price;if(!d.payable){$('orderBtn').disabled=true;$('orderBtn').textContent='支付通道维护中，请稍后再来';$('orderBtn').style.opacity=.6}}}catch(e){}}
+async function createOrder(){
+  var c=$('contact').value.trim();
+  if(c.length<3){alert('请先填写联系方式（至少 3 个字）');return}
+  $('orderBtn').disabled=true;$('orderBtn').textContent='正在下单…';
+  try{
+    const d=await api('/api/buy/order',{contact:c});
+    if(!d.ok){alert(d.error||'下单失败，请稍后再试');$('orderBtn').disabled=false;$('orderBtn').textContent='下单';return}
+    curOrder=d.orderNo;curContact=c;
+    showOrder();
+  }catch(e){alert('网络有点忙，请稍后再试');$('orderBtn').disabled=false;$('orderBtn').textContent='下单'}
+}
+async function showOrder(){
+  if(!curOrder)return;
+  $('orderCard').style.display='block';
+  try{
+    const d=await api('/api/buy/check',{orderNo:curOrder,contact:curContact});
+    var out=$('orderOut');
+    if(!d.ok){out.innerHTML='<span class="warn">'+esc(d.error||'查询失败')+'</span>';return}
+    var h='<p>订单号</p><div class="key">'+esc(curOrder)+'</div>';
+    if(d.status==='issued'){
+      h+='<p class="ok">✅ 卡密已发放，复制后运行快捷指令即可激活：</p><div class="key">'+esc(d.card)+'</div><button id="cpb">复制卡密</button>';
+      if(d.shortcutUrl)h+='<a href="'+esc(d.shortcutUrl)+'" target="_blank" style="text-decoration:none"><button class="ghost" style="margin-top:10px">📥 安装 LU小红书保存助手</button></a>';
+      h+='<p class="small">激活起 365 天有效，一人一卡。换设备请联系卖家解绑。</p>';
+      out.innerHTML=h;var cb=$('cpb');if(cb)cb.onclick=function(){copyText(d.card);cb.textContent='已复制 ✅'};
+      stopPoll();return;
+    }
+    if(d.status==='rejected'){out.innerHTML=h+'<span class="warn">该订单暂未核对到付款信息。如确认已付款，请联系卖家核实，请勿重复下单。</span>';stopPoll();return}
+    if(d.paid){
+      h+='<p class="ok">✅ 已收到你的付款信息，系统正在核对，卡密会发到本页。一般 5 分钟内完成，高峰期处理较慢请耐心等待，刷新本页或稍后回来查询。</p>';
+    }else{
+      h+='<p>应付金额：<b style="color:#E53917;font-size:18px">¥'+esc(d.price)+'</b></p>';
+      if(d.wechatQr)h+='<div class="qr"><p class="small">微信扫码付款</p><img src="'+d.wechatQr+'"></div>';
+      if(d.alipayQr)h+='<div class="qr"><p class="small">支付宝扫码付款</p><img src="'+d.alipayQr+'"></div>';
+      if(d.paypalLink)h+='<p><a href="'+esc(d.paypalLink)+'" target="_blank">🌍 海外买家：用 PayPal 付款</a></p>';
+      h+='<button id="paidBtn" style="margin-top:10px">我已付款</button><p class="small">付款时请备注你的订单号后四位，核对更快。</p>';
+    }
+    out.innerHTML=h;
+    var pb=$('paidBtn');if(pb)pb.onclick=markPaid;
+    startPoll();
+  }catch(e){$('orderOut').innerHTML='<span class="warn">网络有点忙，请稍后再试</span>'}
+}
+async function markPaid(){
+  try{const d=await api('/api/buy/paid',{orderNo:curOrder,contact:curContact});if(d.ok)showOrder();else alert(d.error||'提交失败')}
+  catch(e){alert('网络有点忙，请稍后再试')}
+}
+function startPoll(){if(pollTimer)return;pollTimer=setInterval(function(){if(curOrder)showOrder()},20000)}
+function stopPoll(){if(pollTimer){clearInterval(pollTimer);pollTimer=null}}
+$('orderBtn').onclick=createOrder;
+$('queryBtn').onclick=function(){var no=$('qOrderNo').value.trim(),c=$('qContact').value.trim();if(!no||!c){alert('请填写订单号和联系方式');return}curOrder=no;curContact=c;showOrder();$('orderCard').scrollIntoView({behavior:'smooth'})};
+loadInfo();
+</script>
+</body></html>`;
+
 // ---------- HTTP 服务 ----------
 const sessions = new Set();
 function isAdmin(req) { const t = (req.headers.cookie || '').match(/xhs_admin=([a-f0-9]+)/); return t && sessions.has(t[1]); }
@@ -885,6 +1037,13 @@ details.card summary::-webkit-details-marker{display:none}
 <details class="card" open><summary>💰 余额与成本</summary><div id="balBox" style="margin-top:10px">加载中…</div></details>
 <details class="card" open><summary>⚡ 缓存战绩（省钱系统）</summary><div id="cacheBox" style="margin-top:10px">加载中…</div></details>
 <details class="card" id="claimsSec"><summary>🎫 小红书取卡（待核对 <span id="claimPending">0</span>）</summary><div id="claimsBox" style="margin-top:10px">加载中…</div><p class="sub">买家在取卡页提交订单号后会出现在这里。你先在千帆核对订单已付款，再点「一键发卡」——卡在点击时才生成并绑定该订单号。买家回取卡页凭订单号+联系方式查看卡密。</p></details>
+<details class="card" id="ordersSec"><summary>🛍️ 购买订单（待发卡 <span id="orderPending">0</span>）</summary><div id="ordersBox" style="margin-top:10px">加载中…</div><p class="sub">购买页（/buy，其他平台上架用）的订单：买家下单付款后点「我已付款」会标 ⚡ 并推送你。核对到账后点「一键发卡」，卡会出现在买家订单页。</p></details>
+<details class="card"><summary>💰 购买设置（收款码）</summary>
+<p style="margin-top:10px">微信收款码 <input type="file" id="bcWxFile" accept="image/*"> <img id="bcWxPrev" style="width:64px;height:64px;object-fit:contain;vertical-align:middle;border:1px solid #eee;border-radius:8px"> <button class="ghost" id="bcWxClear">清除</button></p>
+<p>支付宝收款码 <input type="file" id="bcAliFile" accept="image/*"> <img id="bcAliPrev" style="width:64px;height:64px;object-fit:contain;vertical-align:middle;border:1px solid #eee;border-radius:8px"> <button class="ghost" id="bcAliClear">清除</button></p>
+<p>PayPal 收款链接 <input id="bcPaypal" style="width:340px" placeholder="https://www.paypal.com/paypalme/你的名字/25.9（可空）"> <button onclick="saveBuyCfg()">保存购买设置</button> <span id="bcTip"></span></p>
+<p class="sub">收款码图片选好即自动保存（2MB 以内）。购买页 /buy 会显示已配置的收款方式；一个都没配时买家看到「支付通道维护中」。</p>
+</details>
 <details class="card"><summary>📈 近 7 天趋势</summary><div id="trendBox" style="margin-top:10px">加载中…</div></details>
 <details class="card" open><summary>🪪 卡密管理</summary>
 <p style="margin-top:10px"><b>生成卡密</b>　数量 <input id="n" type="number" value="5" style="width:70px"> 备注 <input id="note" style="width:200px" placeholder="如：买家昵称"> <button onclick="gen()">生成</button></p>
@@ -903,11 +1062,23 @@ details.card summary::-webkit-details-marker{display:none}
 <script>
 async function api(p,o){const r=await fetch(p,Object.assign({headers:{'Content-Type':'application/json'}},o||{}));return r.json()}
 function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;')}
+function fmtT(s){if(!s)return '-';var d=new Date(s);if(isNaN(d))return String(s);var p=function(n){return (n<10?'0':'')+n};var t=new Date(d.getTime()+8*3600000);return t.getUTCFullYear()+'-'+p(t.getUTCMonth()+1)+'-'+p(t.getUTCDate())+' '+p(t.getUTCHours())+':'+p(t.getUTCMinutes())}
 function fy(n){return '¥'+(Math.round((+n||0)*100)/100).toFixed(2)}
-async function login(){const d=await api('/api/admin/login',{method:'POST',body:JSON.stringify({key:pw.value})});if(d.ok){loginBox.style.display='none';main.style.display='block';loadStats();refresh();loadCfg();loadClaims();setInterval(function(){loadStats();loadClaims()},30000)}else loginTip.textContent=d.error||'口令错误'}
-async function loadClaims(){const d=await api('/api/admin/claims');if(!d.ok)return;claimPending.textContent=d.pending;if(d.pending>0)claimsSec.open=true;claimsBox.innerHTML=d.claims.length?('<table><tr><th>提交时间</th><th>订单号</th><th>联系方式</th><th>状态</th><th>卡密</th><th>操作</th></tr>'+d.claims.map(function(c){var st=c.status==='issued'?'已发卡':(c.status==='rejected'?'已驳回':'待核对');var ops=c.status==='pending'?('<button data-issue="'+c.id+'">一键发卡</button> <button class="ghost" data-reject="'+c.id+'">驳回</button>'):'';return '<tr><td>'+esc(String(c.createdAt||'').slice(0,16).replace('T',' '))+'</td><td>'+esc(c.orderNo)+'</td><td>'+esc(c.contact)+'</td><td>'+st+'</td><td>'+esc(c.cardKey||'-')+'</td><td>'+ops+'</td></tr>'}).join('')+'</table>'):'暂无申请';claimsBox.querySelectorAll('[data-issue]').forEach(function(b){b.onclick=function(){issueClaim(b.getAttribute('data-issue'))}});claimsBox.querySelectorAll('[data-reject]').forEach(function(b){b.onclick=function(){rejectClaim(b.getAttribute('data-reject'))}})}
+async function login(){const d=await api('/api/admin/login',{method:'POST',body:JSON.stringify({key:pw.value})});if(d.ok){loginBox.style.display='none';main.style.display='block';loadStats();refresh();loadCfg();loadClaims();loadOrders();loadBuyCfg();setInterval(function(){loadStats();loadClaims();loadOrders()},30000)}else loginTip.textContent=d.error||'口令错误'}
+async function loadClaims(){const d=await api('/api/admin/claims');if(!d.ok)return;claimPending.textContent=d.pending;if(d.pending>0)claimsSec.open=true;claimsBox.innerHTML=d.claims.length?('<table><tr><th>提交时间</th><th>订单号</th><th>联系方式</th><th>状态</th><th>卡密</th><th>操作</th></tr>'+d.claims.map(function(c){var st=c.status==='issued'?'已发卡':(c.status==='rejected'?'已驳回':'待核对');var ops=c.status==='pending'?('<button data-issue="'+c.id+'">一键发卡</button> <button class="ghost" data-reject="'+c.id+'">驳回</button>'):'';return '<tr><td>'+esc(fmtT(c.createdAt))+'</td><td>'+esc(c.orderNo)+'</td><td>'+esc(c.contact)+'</td><td>'+st+'</td><td>'+esc(c.cardKey||'-')+'</td><td>'+ops+'</td></tr>'}).join('')+'</table>'):'暂无申请';claimsBox.querySelectorAll('[data-issue]').forEach(function(b){b.onclick=function(){issueClaim(b.getAttribute('data-issue'))}});claimsBox.querySelectorAll('[data-reject]').forEach(function(b){b.onclick=function(){rejectClaim(b.getAttribute('data-reject'))}})}
 async function issueClaim(id){if(!confirm('确认这个订单已付款？点确认后立刻生成卡密，买家即可取卡。'))return;const d=await api('/api/admin/claims/issue',{method:'POST',body:JSON.stringify({id:id})});if(d.ok){loadClaims();refresh();loadStats()}else alert(d.error||'发卡失败')}
 async function rejectClaim(id){if(!confirm('驳回这个申请？买家会看到「暂未通过系统核对」。'))return;await api('/api/admin/claims/reject',{method:'POST',body:JSON.stringify({id:id})});loadClaims()}
+async function loadOrders(){const d=await api('/api/admin/orders');if(!d.ok)return;orderPending.textContent=d.pending;if(d.orders.some(function(o){return o.status==='pending'&&o.paidAt}))ordersSec.open=true;ordersBox.innerHTML=d.orders.length?('<table><tr><th>下单时间</th><th>订单号</th><th>联系方式</th><th>状态</th><th>卡密</th><th>操作</th></tr>'+d.orders.map(function(o){var st=o.status==='issued'?'已发卡':(o.status==='rejected'?'已驳回':(o.paidAt?'⚡已付款待发卡':'待付款'));var ops=o.status==='pending'?('<button data-oissue="'+o.id+'">一键发卡</button> <button class="ghost" data-oreject="'+o.id+'">驳回</button>'):'';return '<tr><td>'+esc(fmtT(o.createdAt))+'</td><td>'+esc(o.orderNo)+'</td><td>'+esc(o.contact)+'</td><td>'+st+'</td><td>'+esc(o.cardKey||'-')+'</td><td>'+ops+'</td></tr>'}).join('')+'</table>'):'暂无订单';ordersBox.querySelectorAll('[data-oissue]').forEach(function(b){b.onclick=function(){issueOrder(b.getAttribute('data-oissue'))}});ordersBox.querySelectorAll('[data-oreject]').forEach(function(b){b.onclick=function(){rejectOrder(b.getAttribute('data-oreject'))}})}
+async function issueOrder(id){if(!confirm('确认这个订单已付款？点确认后立刻生成卡密，买家即可在订单页取卡。'))return;const d=await api('/api/admin/orders/issue',{method:'POST',body:JSON.stringify({id:id})});if(d.ok){loadOrders();refresh();loadStats()}else alert(d.error||'发卡失败')}
+async function rejectOrder(id){if(!confirm('驳回这个订单？买家会看到「暂未核对到付款信息」。'))return;await api('/api/admin/orders/reject',{method:'POST',body:JSON.stringify({id:id})});loadOrders()}
+var bcWx='',bcAli='';
+async function loadBuyCfg(){const d=await api('/api/admin/buy-config');if(!d.ok)return;bcWx=d.wechatQr||'';bcAli=d.alipayQr||'';bcWxPrev.src=bcWx;bcAliPrev.src=bcAli;bcPaypal.value=d.paypalLink||''}
+async function saveBuyCfg(){const d=await api('/api/admin/buy-config',{method:'POST',body:JSON.stringify({paypalLink:bcPaypal.value.trim()})});bcTip.textContent=d.ok?'已保存 ✅':(d.error||'保存失败')}
+async function saveQr(){const d=await api('/api/admin/buy-config',{method:'POST',body:JSON.stringify({wechatQr:bcWx,alipayQr:bcAli})});bcTip.textContent=d.ok?'收款码已保存 ✅':(d.error||'保存失败')}
+function bindQr(inputId,which){var el=document.getElementById(inputId);if(!el)return;el.onchange=function(){var f=el.files&&el.files[0];if(!f)return;if(f.size>2000000){alert('图片太大，请用 2MB 以内的收款码截图');return}var r=new FileReader();r.onload=function(){if(which==='wx'){bcWx=r.result;bcWxPrev.src=bcWx}else{bcAli=r.result;bcAliPrev.src=bcAli}saveQr()};r.readAsDataURL(f)}}
+bindQr('bcWxFile','wx');bindQr('bcAliFile','ali');
+var bcWxClearEl=document.getElementById('bcWxClear');if(bcWxClearEl)bcWxClearEl.onclick=function(){bcWx='';bcWxPrev.src='';saveQr()};
+var bcAliClearEl=document.getElementById('bcAliClear');if(bcAliClearEl)bcAliClearEl.onclick=function(){bcAli='';bcAliPrev.src='';saveQr()};
 async function loadStats(){const d=await api('/api/admin/stats');if(!d.ok)return;const t=d.today;
 kUsers.textContent=t.users;kParses.textContent=t.parses;kAct.textContent=t.activations;kGen.textContent=t.generated;
 kRev.textContent=fy(t.revenue);kCost.textContent=fy(t.cost);kProfit.textContent=fy(t.profit);
@@ -922,13 +1093,13 @@ trendBox.innerHTML='<table><tr><th>日期</th><th>人次</th><th></th><th>新激
 cardMeta.textContent='共 '+d.cards.total+' 张 · 已激活 '+d.cards.activated+' 张 · 未来 7 天到期 '+d.cards.expiring7+' 张';
 topCostBox.innerHTML=d.cards.topCost.length?('<table><tr><th>卡密</th><th>备注</th><th>累计成本</th><th>本月付费</th><th>今日次数</th><th>使用次数</th><th>最近使用</th></tr>'+d.cards.topCost.map(function(c){return '<tr><td>'+esc(c.key)+(c.shareSuspect?' ⚠️疑似分享':'')+'</td><td>'+esc(c.note||'')+'</td><td>'+fy(c.cost)+'</td><td>'+fy(c.monthSpent||0)+'</td><td>'+(c.dayCount||0)+'</td><td>'+c.useCount+'</td><td>'+esc(String(c.lastUsedAt||'-').slice(0,16).replace('T',' '))+'</td></tr>'}).join('')+'</table>'):'暂无数据（部署后从新解析开始累计）';
 hotBox.innerHTML=d.hot.length?('<table><tr><th>帖子</th><th>今日被存</th></tr>'+d.hot.map(function(h){return '<tr><td>'+esc(h.title||h.id)+'</td><td>'+h.n+' 次</td></tr>'}).join('')+'</table>'):'今天还没有解析记录';
-failBox.innerHTML=t.failures.length?('<table><tr><th>时间</th><th>卡密</th><th>原因</th></tr>'+t.failures.map(function(f){return '<tr><td>'+esc(String(f.t).slice(11,19))+'</td><td>'+esc(f.card||'')+'</td><td>'+esc(f.err||'')+'</td></tr>'}).join('')+'</table>'):'今天没有失败记录 🎉';
+failBox.innerHTML=t.failures.length?('<table><tr><th>时间</th><th>卡密</th><th>原因</th></tr>'+t.failures.map(function(f){return '<tr><td>'+esc(fmtT(f.t).slice(11))+'</td><td>'+esc(f.card||'')+'</td><td>'+esc(f.err||'')+'</td></tr>'}).join('')+'</table>'):'今天没有失败记录 🎉';
 }
 async function loadCfg(){const d=await api('/api/admin/app-config');if(d.ok&&d.config){cfgVer.value=d.config.latestVer||0;cfgNote.value=d.config.updateNote||'';cfgUrl.value=d.config.updateUrl||'';cfgPrice.value=d.config.priceRmb||25.9;cfgBudget.value=(d.config.paidBudgetRmb!==undefined?d.config.paidBudgetRmb:1.5);cfgCap.value=(d.config.dailyCap!==undefined?d.config.dailyCap:200);cfgSCUrl.value=d.config.shortcutUrl||''}}
 async function saveCfg(){const d=await api('/api/admin/app-config',{method:'POST',body:JSON.stringify({latestVer:parseFloat(cfgVer.value)||0,updateNote:cfgNote.value,updateUrl:cfgUrl.value.trim(),priceRmb:parseFloat(cfgPrice.value)||25.9,paidBudgetRmb:parseFloat(cfgBudget.value)||0,dailyCap:parseInt(cfgCap.value)||0,shortcutUrl:cfgSCUrl.value.trim()})});cfgTip.textContent=d.ok?'已保存 ✅':'保存失败'}
 async function gen(){const d=await api('/api/admin/generate',{method:'POST',body:JSON.stringify({count:+n.value,note:note.value})});if(d.ok){newKeys.textContent=d.keys.join('\\n');refresh();loadStats()}else alert(d.error||'生成失败')}
 async function refresh(){const d=await api('/api/admin/cards'+(q.value?'?q='+encodeURIComponent(q.value):''));if(!d.ok){list.innerHTML='未登录';return}
-list.innerHTML='<table><tr><th>卡密</th><th>备注</th><th>状态</th><th>激活</th><th>到期</th><th>剩余</th><th>次数</th><th>累计成本</th><th>操作</th></tr>'+d.cards.map(function(c){var st=c.status==='revoked'?'已作废':(!c.activatedAt?'未激活':(c.daysLeft===0?'已过期':'使用中'))+(c.shareSuspect?' ⚠️疑似分享':'');return '<tr><td>'+esc(c.key)+'</td><td>'+esc(c.note||'')+'</td><td>'+st+'</td><td>'+esc(c.activatedAt||'-')+'</td><td>'+esc(c.expiresAt||'-')+'</td><td>'+(c.daysLeft==null?'-':c.daysLeft+'天')+'</td><td>'+(c.useCount||0)+'</td><td>'+fy(c.costTotal||0)+'</td><td><button class="ghost" onclick="rev(\\''+c.key+'\\')">'+(c.status==='revoked'?'恢复':'作废')+'</button> '+(c.activatedAt&&c.deviceId?'<button class="ghost" onclick="unb(\\''+c.key+'\\')">解绑</button> ':'')+'<button class="ghost" onclick="del(\\''+c.key+'\\')">删除</button></td></tr>'}).join('')+'</table>'}
+list.innerHTML='<table><tr><th>卡密</th><th>备注</th><th>状态</th><th>激活</th><th>到期</th><th>剩余</th><th>次数</th><th>累计成本</th><th>操作</th></tr>'+d.cards.map(function(c){var st=c.status==='revoked'?'已作废':(!c.activatedAt?'未激活':(c.daysLeft===0?'已过期':'使用中'))+(c.shareSuspect?' ⚠️疑似分享':'');return '<tr><td>'+esc(c.key)+'</td><td>'+esc(c.note||'')+'</td><td>'+st+'</td><td>'+esc(fmtT(c.activatedAt))+'</td><td>'+esc(fmtT(c.expiresAt))+'</td><td>'+(c.daysLeft==null?'-':c.daysLeft+'天')+'</td><td>'+(c.useCount||0)+'</td><td>'+fy(c.costTotal||0)+'</td><td><button class="ghost" onclick="rev(\\''+c.key+'\\')">'+(c.status==='revoked'?'恢复':'作废')+'</button> '+(c.activatedAt&&c.deviceId?'<button class="ghost" onclick="unb(\\''+c.key+'\\')">解绑</button> ':'')+'<button class="ghost" onclick="del(\\''+c.key+'\\')">删除</button></td></tr>'}).join('')+'</table>'}
 async function rev(k){await api('/api/admin/revoke',{method:'POST',body:JSON.stringify({key:k})});refresh()}
 async function unb(k){if(!confirm('解绑这张卡的设备？解绑后买家可在任意设备重新激活，到期日不变。'))return;await api('/api/admin/unbind',{method:'POST',body:JSON.stringify({key:k})});refresh()}
 async function del(k){if(!confirm('永久删除这张卡？删了不能恢复。'))return;await api('/api/admin/delete',{method:'POST',body:JSON.stringify({key:k})});refresh()}
@@ -969,6 +1140,53 @@ const server = http.createServer(async (req, res) => {
       saveData(data);
       pushNotify('LU小红书保存助手 · 新的取卡申请', '订单号：' + orderNo + '\n联系方式：' + contact + '\n请到千帆核对付款后，在后台「小红书取卡」里一键发卡。');
       return json(res, 200, { ok: true, status: 'pending', created: true });
+    }
+    if (req.method === 'GET' && u.pathname === '/buy') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(BUY_HTML);
+      return;
+    }
+    if (req.method === 'GET' && u.pathname === '/api/buy/info') {
+      normalizeData();
+      return json(res, 200, { ok: true, price: (data.appConfig && data.appConfig.priceRmb) || 25.9, payable: buyPayable() });
+    }
+    if (req.method === 'POST' && u.pathname === '/api/buy/order') {
+      let bb = {};
+      try { bb = JSON.parse((await readBody(req)) || '{}'); } catch {}
+      const contact = String(bb.contact || '').trim();
+      if (contact.length < 3 || contact.length > 64) return json(res, 400, { ok: false, error: '联系方式格式不对，请核对后重试' });
+      const bip = clientIpOf(req);
+      if (!claimRate(bip + ':buyq', 60, 3600000)) return json(res, 429, { ok: false, error: '操作太频繁了，请稍后再试' });
+      normalizeData();
+      if (!buyPayable()) return json(res, 503, { ok: false, error: '支付通道维护中，请稍后再来，或联系卖家购买' });
+      if (!claimRate(bip + ':buyc', 8, 3600000)) return json(res, 429, { ok: false, error: '下单太频繁了，请稍后再试' });
+      const orderNo = genOrderNo();
+      data.orders.push({ id: crypto.randomBytes(6).toString('hex'), orderNo, contact, status: 'pending', cardKey: null, createdAt: new Date().toISOString(), paidAt: null, decidedAt: null });
+      saveData(data);
+      return json(res, 200, { ok: true, orderNo });
+    }
+    if (req.method === 'POST' && (u.pathname === '/api/buy/check' || u.pathname === '/api/buy/paid')) {
+      let bb = {};
+      try { bb = JSON.parse((await readBody(req)) || '{}'); } catch {}
+      const orderNo = String(bb.orderNo || '').trim();
+      const contact = String(bb.contact || '').trim();
+      const bip = clientIpOf(req);
+      if (!claimRate(bip + ':buyq', 60, 3600000)) return json(res, 429, { ok: false, error: '查询太频繁了，请稍后再试' });
+      normalizeData();
+      const o = data.orders.find((x) => x.orderNo === orderNo);
+      if (!o || o.contact !== contact) return json(res, 403, { ok: false, error: '订单号或联系方式不正确，请核对后重试' });
+      if (u.pathname === '/api/buy/paid') {
+        if (o.status === 'pending' && !o.paidAt) {
+          o.paidAt = new Date().toISOString();
+          saveData(data);
+          pushNotify('LU小红书保存助手 · 买家已付款待发卡', '订单号：' + o.orderNo + '\n联系方式：' + o.contact + '\n金额：¥' + ((data.appConfig && data.appConfig.priceRmb) || 25.9) + '\n请核对收款后，在后台「购买订单」里一键发卡。');
+        }
+        return json(res, 200, { ok: true });
+      }
+      if (o.status === 'issued') return json(res, 200, { ok: true, status: 'issued', card: o.cardKey, shortcutUrl: data.appConfig.shortcutUrl || '' });
+      if (o.status === 'rejected') return json(res, 200, { ok: true, status: 'rejected' });
+      const bc = data.buyConfig || {};
+      return json(res, 200, { ok: true, status: 'pending', paid: !!o.paidAt, price: (data.appConfig && data.appConfig.priceRmb) || 25.9, wechatQr: bc.wechatQr || '', alipayQr: bc.alipayQr || '', paypalLink: bc.paypalLink || '' });
     }
     if (req.method === 'GET' && u.pathname === '/admin') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -1070,6 +1288,8 @@ const server = http.createServer(async (req, res) => {
       const ctx = { calls: [], card: body.__card || null };
       try {
         const result = await parseNote(url, ctx);
+        // v4.8：空结果断言——任何路径漏出空结果都在这里落成失败（净化文案 + 后台失败记录），不再静默空成功
+        if (!result || !Array.isArray(result.media) || !result.media.length) throw new Error('没有解析到任何媒体');
         // v4.2 分组返回：指令销售版可直接取 groups，省掉本地分类循环（逻辑藏服务器）
         const groups42 = { images: [], video: null, videoOrigin: null, cover: null, live: [] };
         const imgByIdx42 = [];
@@ -1166,6 +1386,43 @@ const server = http.createServer(async (req, res) => {
         normalizeData();
         const cl = data.claims.find((c) => c.id === String(b.id || ''));
         if (cl && cl.status === 'pending') { cl.status = 'rejected'; cl.decidedAt = new Date().toISOString(); saveData(data); }
+        return json(res, 200, { ok: true });
+      }
+      if (u.pathname === '/api/admin/orders' && req.method === 'GET') {
+        normalizeData();
+        return json(res, 200, { ok: true, orders: data.orders.slice(-200).reverse(), pending: data.orders.filter((o) => o.status === 'pending').length });
+      }
+      if (u.pathname === '/api/admin/orders/issue') {
+        normalizeData();
+        const o = data.orders.find((x) => x.id === String(b.id || ''));
+        if (!o) return json(res, 404, { ok: false, error: '订单不存在' });
+        if (o.status === 'issued') return json(res, 200, { ok: true, card: o.cardKey });
+        const key = genKey();
+        data.cards.push({ key, note: '购买页订单 ' + o.orderNo, createdAt: new Date().toISOString(), activatedAt: null, expiresAt: null, deviceId: null, prevDeviceId: null, deviceRotatedAt: 0, shareSuspect: false, lastCurrentIp: null, status: 'active', useCount: 0, lastUsedAt: null });
+        { const gb = dayBucket(dayKeyOf(Date.now())); gb.generated += 1; data.totals.generated += 1; }
+        o.status = 'issued'; o.cardKey = key; o.decidedAt = new Date().toISOString();
+        saveData(data);
+        return json(res, 200, { ok: true, card: key });
+      }
+      if (u.pathname === '/api/admin/orders/reject') {
+        normalizeData();
+        const o = data.orders.find((x) => x.id === String(b.id || ''));
+        if (o && o.status === 'pending') { o.status = 'rejected'; o.decidedAt = new Date().toISOString(); saveData(data); }
+        return json(res, 200, { ok: true });
+      }
+      if (u.pathname === '/api/admin/buy-config' && req.method === 'GET') {
+        normalizeData();
+        const bc = data.buyConfig || {};
+        return json(res, 200, { ok: true, wechatQr: bc.wechatQr || '', alipayQr: bc.alipayQr || '', paypalLink: bc.paypalLink || '' });
+      }
+      if (u.pathname === '/api/admin/buy-config' && req.method === 'POST') {
+        normalizeData();
+        const bc = data.buyConfig;
+        const qrOk = (v) => typeof v === 'string' && (v === '' || (v.startsWith('data:image/') && v.length <= 2800000));
+        if (b.wechatQr !== undefined) { if (!qrOk(b.wechatQr)) return json(res, 400, { ok: false, error: '微信收款码图片不对或太大（请用 2MB 以内的图片）' }); bc.wechatQr = b.wechatQr; }
+        if (b.alipayQr !== undefined) { if (!qrOk(b.alipayQr)) return json(res, 400, { ok: false, error: '支付宝收款码图片不对或太大（请用 2MB 以内的图片）' }); bc.alipayQr = b.alipayQr; }
+        if (b.paypalLink !== undefined) { const p = String(b.paypalLink || '').trim(); if (p && !/^https:\/\//i.test(p)) return json(res, 400, { ok: false, error: 'PayPal 链接要以 https:// 开头' }); bc.paypalLink = p.slice(0, 500); }
+        saveData(data);
         return json(res, 200, { ok: true });
       }
       if (u.pathname === '/api/admin/generate') {
