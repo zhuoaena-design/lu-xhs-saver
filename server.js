@@ -15,6 +15,12 @@
 //    XHS_CACHE_OFF=1 可关）；②评论抽取（页面路线从 __INITIAL_STATE__ 里按形状找评论数组，含楼中楼，
 //    按点赞降序取前 20，评论图一律 originUrl 原图）；③笔记元数据 meta（发布时间/点赞/收藏/评论/分享数，
 //    双路线 tolerant 抽取，合并时 TikHub 非空优先）。
+// v4.7 改动：小红书取卡系统（核对后发卡，Jn 定稿、与 LU 同款）：固定发货链接指向 /claim，
+//    买家提交订单号+联系方式生成待核对申请（可选 Server酱推送，env XHS_PUSH_KEY）；Jn 在千帆
+//    核对已付款后于后台「🎫 小红书取卡」一键发卡——卡在这一刻才现生成并绑定订单号，无预生成
+//    卡池；一单一卡、重复提交不新建、错联系方式只给笼统报错、提交/查询限流。买家文案按话术
+//    纪律：只说系统核对/系统自动发卡、等待 5 分钟内、久等归因系统繁忙/高峰期。claims 存主数据
+//    文档（Redis 持久化已于 v4.6.1 修复并实测存活后才上线本功能）。
 // v4.6.1 热修：Redis 令牌环境变量名拼写修复——旧代码把 TOKEN 拆成 'TO','KEN' 再 join('_')，
 //    拼出的名字多个下划线（…_TO_KEN），永远读不到 Render 里的 UPSTASH_REDIS_REST_TOKEN，
 //    导致 USE_REDIS 恒假、store 恒 file、卡数据每次重启清零（Jn 的环境变量一直是对的，是代码的错）。
@@ -96,6 +102,8 @@ function normalizeData() {
   if (data.appConfig.priceRmb === undefined) data.appConfig.priceRmb = 25.9;
   if (data.appConfig.paidBudgetRmb === undefined) data.appConfig.paidBudgetRmb = 1.5;
   if (data.appConfig.dailyCap === undefined) data.appConfig.dailyCap = 200;
+  if (data.appConfig.shortcutUrl === undefined) data.appConfig.shortcutUrl = '';
+  if (!Array.isArray(data.claims)) data.claims = [];
   if (!data.usage || typeof data.usage !== 'object') data.usage = {};
   if (!data.totals || typeof data.totals !== 'object') data.totals = { parses: 0, success: 0, fail: 0, cost: 0, cacheHits: 0, cacheSaved: 0, activations: 0, revenue: 0, generated: 0, cacheEntries: 0, msTotal: 0 };
   // 更新口令的本地轮换密钥（LU 的口令由更新中心发布；本产品更新中心条目未建，先用同一 30 分钟轮换规则本地生成）
@@ -753,6 +761,83 @@ async function parseNote(url, ctx) {
   return merged;
 }
 
+// ---------- v4.7 取卡系统（核对后发卡） ----------
+const PUSH_KEY = process.env.XHS_PUSH_KEY || '';
+function pushNotify(title, desp) {
+  if (!PUSH_KEY) return;
+  try {
+    fetch('https://sctapi.ftqq.com/' + PUSH_KEY + '.send', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'title=' + encodeURIComponent(title) + '&desp=' + encodeURIComponent(desp) }).catch(() => {});
+  } catch {}
+}
+const claimHits = new Map();
+function claimRate(key, max, windowMs) {
+  const now = Date.now();
+  const arr = (claimHits.get(key) || []).filter((t) => now - t < windowMs);
+  arr.push(now);
+  claimHits.set(key, arr);
+  return arr.length <= max;
+}
+const CLAIM_HTML = `<!doctype html>
+<html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LU小红书保存助手 · 领取卡密</title>
+<style>
+body{font-family:-apple-system,system-ui,sans-serif;margin:0;padding:22px;color:#20222a;background:linear-gradient(135deg,#FFF6EC,#FDEFF6,#EEF6FF);min-height:100vh}
+.wrap{max-width:520px;margin:0 auto}
+.card{background:rgba(255,255,255,.9);border:1px solid #f3e4d3;border-radius:16px;padding:20px;margin:14px 0;box-shadow:0 8px 24px rgba(255,153,201,.14)}
+h1{font-size:21px;margin:0 0 6px}
+.sub{color:#8a8f98;font-size:13px;line-height:1.6}
+input{font-size:15px;padding:10px 12px;border:1px solid #e5ddd2;border-radius:10px;width:100%;box-sizing:border-box;margin:6px 0 12px;background:#fff}
+button{background:#20222a;color:#fff;cursor:pointer;border:none;padding:11px 18px;border-radius:10px;font-size:15px;width:100%}
+button.ghost{background:#fff;color:#20222a;border:1px solid #e5ddd2}
+.key{font-size:22px;font-weight:700;letter-spacing:1px;text-align:center;padding:14px;background:#FFF6EC;border-radius:12px;margin:10px 0;word-break:break-all}
+.ok{color:#0A6635}.warn{color:#E53917}
+.small{font-size:12px;color:#8a8f98;line-height:1.7}
+</style></head>
+<body><div class="wrap">
+<div class="card">
+<h1>📕 LU小红书保存助手 · 领取卡密</h1>
+<p class="sub">付款完成后，在这里输入你的<b>小红书订单号</b>和下单时留的<b>联系方式</b>（手机号或微信号），系统核对订单后自动发卡，一般 5 分钟内完成。</p>
+<label>小红书订单号</label>
+<input id="ord" placeholder="在小红书订单详情里复制订单号" autocomplete="off">
+<label>联系方式</label>
+<input id="con" placeholder="手机号或微信号" autocomplete="off">
+<button onclick="go()">查看卡密</button>
+<div id="out" style="margin-top:14px"></div>
+</div>
+<div class="card small">
+<b>使用方法</b><br>
+1. 拿到卡密后点「复制卡密」<br>
+2. 打开快捷指令「LU小红书保存助手」运行一次，按提示粘贴卡密即可激活（年卡自激活日起 365 天有效）<br>
+3. 如遇系统繁忙、高峰期处理较慢，请稍后再回到本页查看；长时间未完成可联系卖家核实，请勿重复提交。
+</div>
+</div>
+<script>
+var out=document.getElementById('out');
+function esc(s){return String(s||'').replace(/[&<>"]/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})}
+function copyKey(k){if(navigator.clipboard)navigator.clipboard.writeText(k);var b=document.getElementById('cpb');if(b)b.textContent='已复制 ✅'}
+async function go(){
+  var orderNo=document.getElementById('ord').value.trim();
+  var contact=document.getElementById('con').value.trim();
+  if(!orderNo||!contact){out.innerHTML='<span class="warn">请先填写订单号和联系方式</span>';return}
+  out.textContent='查询中…';
+  try{
+    var r=await fetch('/api/claim/check',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({orderNo:orderNo,contact:contact})});
+    var d=await r.json();
+    if(!d.ok){out.innerHTML='<span class="warn">'+esc(d.error||'查询失败，请稍后重试')+'</span>';return}
+    if(d.status==='issued'){
+      var h='<p class="ok">🎉 系统已核对通过，你的年卡卡密：</p><div class="key">'+esc(d.card)+'</div><button id="cpb">复制卡密</button>';
+      if(d.shortcutUrl)h+='<a href="'+esc(d.shortcutUrl)+'" target="_blank" style="text-decoration:none"><button class="ghost" style="margin-top:10px">📥 安装 LU小红书保存助手</button></a>';
+      out.innerHTML=h;var cb=document.getElementById('cpb');if(cb)cb.onclick=function(){copyKey(d.card)};
+    }else if(d.status==='rejected'){
+      out.innerHTML='该订单暂未通过系统核对。如确认订单已付款，请联系卖家核实，请勿重复提交。';
+    }else{
+      out.innerHTML='✅ 已提交！系统正在核对订单，核对通过后<b>系统自动发卡</b>。一般 5 分钟内完成，请稍后回到本页，输入相同的订单号和联系方式查看卡密。如遇高峰期处理较慢，请耐心等待。';
+    }
+  }catch(e){out.innerHTML='<span class="warn">网络有点忙，请稍后再试</span>'}
+}
+</script>
+</body></html>`;
+
 // ---------- HTTP 服务 ----------
 const sessions = new Set();
 function isAdmin(req) { const t = (req.headers.cookie || '').match(/xhs_admin=([a-f0-9]+)/); return t && sessions.has(t[1]); }
@@ -799,6 +884,7 @@ details.card summary::-webkit-details-marker{display:none}
 </div>
 <details class="card" open><summary>💰 余额与成本</summary><div id="balBox" style="margin-top:10px">加载中…</div></details>
 <details class="card" open><summary>⚡ 缓存战绩（省钱系统）</summary><div id="cacheBox" style="margin-top:10px">加载中…</div></details>
+<details class="card" id="claimsSec"><summary>🎫 小红书取卡（待核对 <span id="claimPending">0</span>）</summary><div id="claimsBox" style="margin-top:10px">加载中…</div><p class="sub">买家在取卡页提交订单号后会出现在这里。你先在千帆核对订单已付款，再点「一键发卡」——卡在点击时才生成并绑定该订单号。买家回取卡页凭订单号+联系方式查看卡密。</p></details>
 <details class="card"><summary>📈 近 7 天趋势</summary><div id="trendBox" style="margin-top:10px">加载中…</div></details>
 <details class="card" open><summary>🪪 卡密管理</summary>
 <p style="margin-top:10px"><b>生成卡密</b>　数量 <input id="n" type="number" value="5" style="width:70px"> 备注 <input id="note" style="width:200px" placeholder="如：买家昵称"> <button onclick="gen()">生成</button></p>
@@ -811,13 +897,17 @@ details.card summary::-webkit-details-marker{display:none}
 <details class="card"><summary>⚠️ 今日失败记录</summary><div id="failBox" style="margin-top:10px">加载中…</div></details>
 <details class="card"><summary>⚙️ 版本 / 更新 / 定价</summary>
 <p style="margin-top:10px">latestVer <input id="cfgVer" type="number" step="0.1" style="width:80px"> 更新说明 <input id="cfgNote" style="width:240px"> 更新链接 <input id="cfgUrl" style="width:240px"> 年卡售价 ¥ <input id="cfgPrice" type="number" step="0.1" style="width:80px"> 每卡月付费预算 ¥ <input id="cfgBudget" type="number" step="0.1" style="width:80px"> 每卡日解析上限 <input id="cfgCap" type="number" step="1" style="width:80px"> <button onclick="saveCfg()">保存</button> <span id="cfgTip"></span></p>
+<p>取卡页安装链接 <input id="cfgSCUrl" style="width:340px" placeholder="最终销售版快捷指令 iCloud 链接（填了买家取卡后能看到安装按钮）"> <span class="sub">改完点上面「保存」一起生效</span></p>
 </details>
 </div>
 <script>
 async function api(p,o){const r=await fetch(p,Object.assign({headers:{'Content-Type':'application/json'}},o||{}));return r.json()}
 function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;')}
 function fy(n){return '¥'+(Math.round((+n||0)*100)/100).toFixed(2)}
-async function login(){const d=await api('/api/admin/login',{method:'POST',body:JSON.stringify({key:pw.value})});if(d.ok){loginBox.style.display='none';main.style.display='block';loadStats();refresh();loadCfg();setInterval(loadStats,30000)}else loginTip.textContent=d.error||'口令错误'}
+async function login(){const d=await api('/api/admin/login',{method:'POST',body:JSON.stringify({key:pw.value})});if(d.ok){loginBox.style.display='none';main.style.display='block';loadStats();refresh();loadCfg();loadClaims();setInterval(function(){loadStats();loadClaims()},30000)}else loginTip.textContent=d.error||'口令错误'}
+async function loadClaims(){const d=await api('/api/admin/claims');if(!d.ok)return;claimPending.textContent=d.pending;if(d.pending>0)claimsSec.open=true;claimsBox.innerHTML=d.claims.length?('<table><tr><th>提交时间</th><th>订单号</th><th>联系方式</th><th>状态</th><th>卡密</th><th>操作</th></tr>'+d.claims.map(function(c){var st=c.status==='issued'?'已发卡':(c.status==='rejected'?'已驳回':'待核对');var ops=c.status==='pending'?('<button data-issue="'+c.id+'">一键发卡</button> <button class="ghost" data-reject="'+c.id+'">驳回</button>'):'';return '<tr><td>'+esc(String(c.createdAt||'').slice(0,16).replace('T',' '))+'</td><td>'+esc(c.orderNo)+'</td><td>'+esc(c.contact)+'</td><td>'+st+'</td><td>'+esc(c.cardKey||'-')+'</td><td>'+ops+'</td></tr>'}).join('')+'</table>'):'暂无申请';claimsBox.querySelectorAll('[data-issue]').forEach(function(b){b.onclick=function(){issueClaim(b.getAttribute('data-issue'))}});claimsBox.querySelectorAll('[data-reject]').forEach(function(b){b.onclick=function(){rejectClaim(b.getAttribute('data-reject'))}})}
+async function issueClaim(id){if(!confirm('确认这个订单已付款？点确认后立刻生成卡密，买家即可取卡。'))return;const d=await api('/api/admin/claims/issue',{method:'POST',body:JSON.stringify({id:id})});if(d.ok){loadClaims();refresh();loadStats()}else alert(d.error||'发卡失败')}
+async function rejectClaim(id){if(!confirm('驳回这个申请？买家会看到「暂未通过系统核对」。'))return;await api('/api/admin/claims/reject',{method:'POST',body:JSON.stringify({id:id})});loadClaims()}
 async function loadStats(){const d=await api('/api/admin/stats');if(!d.ok)return;const t=d.today;
 kUsers.textContent=t.users;kParses.textContent=t.parses;kAct.textContent=t.activations;kGen.textContent=t.generated;
 kRev.textContent=fy(t.revenue);kCost.textContent=fy(t.cost);kProfit.textContent=fy(t.profit);
@@ -834,8 +924,8 @@ topCostBox.innerHTML=d.cards.topCost.length?('<table><tr><th>卡密</th><th>备�
 hotBox.innerHTML=d.hot.length?('<table><tr><th>帖子</th><th>今日被存</th></tr>'+d.hot.map(function(h){return '<tr><td>'+esc(h.title||h.id)+'</td><td>'+h.n+' 次</td></tr>'}).join('')+'</table>'):'今天还没有解析记录';
 failBox.innerHTML=t.failures.length?('<table><tr><th>时间</th><th>卡密</th><th>原因</th></tr>'+t.failures.map(function(f){return '<tr><td>'+esc(String(f.t).slice(11,19))+'</td><td>'+esc(f.card||'')+'</td><td>'+esc(f.err||'')+'</td></tr>'}).join('')+'</table>'):'今天没有失败记录 🎉';
 }
-async function loadCfg(){const d=await api('/api/admin/app-config');if(d.ok&&d.config){cfgVer.value=d.config.latestVer||0;cfgNote.value=d.config.updateNote||'';cfgUrl.value=d.config.updateUrl||'';cfgPrice.value=d.config.priceRmb||25.9;cfgBudget.value=(d.config.paidBudgetRmb!==undefined?d.config.paidBudgetRmb:1.5);cfgCap.value=(d.config.dailyCap!==undefined?d.config.dailyCap:200)}}
-async function saveCfg(){const d=await api('/api/admin/app-config',{method:'POST',body:JSON.stringify({latestVer:parseFloat(cfgVer.value)||0,updateNote:cfgNote.value,updateUrl:cfgUrl.value.trim(),priceRmb:parseFloat(cfgPrice.value)||25.9,paidBudgetRmb:parseFloat(cfgBudget.value)||0,dailyCap:parseInt(cfgCap.value)||0})});cfgTip.textContent=d.ok?'已保存 ✅':'保存失败'}
+async function loadCfg(){const d=await api('/api/admin/app-config');if(d.ok&&d.config){cfgVer.value=d.config.latestVer||0;cfgNote.value=d.config.updateNote||'';cfgUrl.value=d.config.updateUrl||'';cfgPrice.value=d.config.priceRmb||25.9;cfgBudget.value=(d.config.paidBudgetRmb!==undefined?d.config.paidBudgetRmb:1.5);cfgCap.value=(d.config.dailyCap!==undefined?d.config.dailyCap:200);cfgSCUrl.value=d.config.shortcutUrl||''}}
+async function saveCfg(){const d=await api('/api/admin/app-config',{method:'POST',body:JSON.stringify({latestVer:parseFloat(cfgVer.value)||0,updateNote:cfgNote.value,updateUrl:cfgUrl.value.trim(),priceRmb:parseFloat(cfgPrice.value)||25.9,paidBudgetRmb:parseFloat(cfgBudget.value)||0,dailyCap:parseInt(cfgCap.value)||0,shortcutUrl:cfgSCUrl.value.trim()})});cfgTip.textContent=d.ok?'已保存 ✅':'保存失败'}
 async function gen(){const d=await api('/api/admin/generate',{method:'POST',body:JSON.stringify({count:+n.value,note:note.value})});if(d.ok){newKeys.textContent=d.keys.join('\\n');refresh();loadStats()}else alert(d.error||'生成失败')}
 async function refresh(){const d=await api('/api/admin/cards'+(q.value?'?q='+encodeURIComponent(q.value):''));if(!d.ok){list.innerHTML='未登录';return}
 list.innerHTML='<table><tr><th>卡密</th><th>备注</th><th>状态</th><th>激活</th><th>到期</th><th>剩余</th><th>次数</th><th>累计成本</th><th>操作</th></tr>'+d.cards.map(function(c){var st=c.status==='revoked'?'已作废':(!c.activatedAt?'未激活':(c.daysLeft===0?'已过期':'使用中'))+(c.shareSuspect?' ⚠️疑似分享':'');return '<tr><td>'+esc(c.key)+'</td><td>'+esc(c.note||'')+'</td><td>'+st+'</td><td>'+esc(c.activatedAt||'-')+'</td><td>'+esc(c.expiresAt||'-')+'</td><td>'+(c.daysLeft==null?'-':c.daysLeft+'天')+'</td><td>'+(c.useCount||0)+'</td><td>'+fy(c.costTotal||0)+'</td><td><button class="ghost" onclick="rev(\\''+c.key+'\\')">'+(c.status==='revoked'?'恢复':'作废')+'</button> '+(c.activatedAt&&c.deviceId?'<button class="ghost" onclick="unb(\\''+c.key+'\\')">解绑</button> ':'')+'<button class="ghost" onclick="del(\\''+c.key+'\\')">删除</button></td></tr>'}).join('')+'</table>'}
@@ -852,6 +942,33 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
       res.end('LU小红书保存助手 server ok');
       return;
+    }
+    if (req.method === 'GET' && u.pathname === '/claim') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(CLAIM_HTML);
+      return;
+    }
+    if (req.method === 'POST' && u.pathname === '/api/claim/check') {
+      let cb = {};
+      try { cb = JSON.parse((await readBody(req)) || '{}'); } catch {}
+      const orderNo = String(cb.orderNo || '').trim();
+      const contact = String(cb.contact || '').trim();
+      if (!/^[A-Za-z0-9-]{8,40}$/.test(orderNo) || contact.length < 3 || contact.length > 64) return json(res, 400, { ok: false, error: '订单号或联系方式格式不对，请核对后重试' });
+      const cip = clientIpOf(req);
+      if (!claimRate(cip + ':q', 60, 3600000)) return json(res, 429, { ok: false, error: '查询太频繁了，请稍后再试' });
+      normalizeData();
+      const found = data.claims.find((c) => c.orderNo === orderNo);
+      if (found) {
+        if (found.contact !== contact) return json(res, 403, { ok: false, error: '订单号或联系方式不正确，请核对后重试' });
+        if (found.status === 'issued') return json(res, 200, { ok: true, status: 'issued', card: found.cardKey, shortcutUrl: data.appConfig.shortcutUrl || '' });
+        if (found.status === 'rejected') return json(res, 200, { ok: true, status: 'rejected' });
+        return json(res, 200, { ok: true, status: 'pending' });
+      }
+      if (!claimRate(cip + ':c', 8, 3600000)) return json(res, 429, { ok: false, error: '提交太频繁了，请稍后再试' });
+      data.claims.push({ id: crypto.randomBytes(6).toString('hex'), orderNo, contact, status: 'pending', cardKey: null, createdAt: new Date().toISOString(), decidedAt: null });
+      saveData(data);
+      pushNotify('LU小红书保存助手 · 新的取卡申请', '订单号：' + orderNo + '\n联系方式：' + contact + '\n请到千帆核对付款后，在后台「小红书取卡」里一键发卡。');
+      return json(res, 200, { ok: true, status: 'pending', created: true });
     }
     if (req.method === 'GET' && u.pathname === '/admin') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -1009,7 +1126,7 @@ const server = http.createServer(async (req, res) => {
         if (req.method === 'GET') return json(res, 200, { ok: true, config: data.appConfig });
         if (req.method === 'POST') {
           const b = JSON.parse(await readBody(req) || '{}');
-          data.appConfig = { latestVer: Math.max(0, parseFloat(b.latestVer) || 0), updateNote: String(b.updateNote || '').slice(0, 1000), updateUrl: String(b.updateUrl || '').slice(0, 500), priceRmb: Math.max(0, parseFloat(b.priceRmb !== undefined ? b.priceRmb : data.appConfig.priceRmb) || 25.9), paidBudgetRmb: Math.max(0, parseFloat(b.paidBudgetRmb !== undefined ? b.paidBudgetRmb : data.appConfig.paidBudgetRmb) || 0), dailyCap: Math.max(0, parseInt(b.dailyCap !== undefined ? b.dailyCap : data.appConfig.dailyCap) || 0) };
+          data.appConfig = { latestVer: Math.max(0, parseFloat(b.latestVer) || 0), updateNote: String(b.updateNote || '').slice(0, 1000), updateUrl: String(b.updateUrl || '').slice(0, 500), priceRmb: Math.max(0, parseFloat(b.priceRmb !== undefined ? b.priceRmb : data.appConfig.priceRmb) || 25.9), paidBudgetRmb: Math.max(0, parseFloat(b.paidBudgetRmb !== undefined ? b.paidBudgetRmb : data.appConfig.paidBudgetRmb) || 0), dailyCap: Math.max(0, parseInt(b.dailyCap !== undefined ? b.dailyCap : data.appConfig.dailyCap) || 0), shortcutUrl: String(b.shortcutUrl !== undefined ? b.shortcutUrl : (data.appConfig.shortcutUrl || '')).slice(0, 500) };
           saveData(data);
           return json(res, 200, { ok: true, config: data.appConfig });
         }
@@ -1029,6 +1146,28 @@ const server = http.createServer(async (req, res) => {
         return json(res, 200, { ok: true, today: { date: todayKey, users: Object.keys(tb.users || {}).length, parses: tb.parses || 0, success: tb.success || 0, fail: tb.fail || 0, successRate: tb.parses ? Math.round(tb.success / tb.parses * 1000) / 10 : null, avgMs: tb.success ? Math.round(tb.msTotal / tb.success) : null, tikhubCalls: tb.tikhubCalls || 0, cost: tb.cost || 0, cacheHits: tb.cacheHits || 0, cacheSaved: tb.cacheSaved || 0, cacheRate: tb.parses ? Math.round(tb.cacheHits / tb.parses * 1000) / 10 : null, activations: tb.activations || 0, generated: tb.generated || 0, revenue: tb.revenue || 0, profit: Math.round(((tb.revenue || 0) - (tb.cost || 0)) * 100) / 100, failures: tb.failures || [] }, totals: data.totals, series7: series, balance: bal, runwayDays, cards: { total: data.cards.length, activated: data.cards.filter(c => c.activatedAt).length, expiring7, topCost }, hot, priceRmb: (data.appConfig && data.appConfig.priceRmb) || 25.9, paidBudgetRmb: (data.appConfig && data.appConfig.paidBudgetRmb) || 0, dailyCap: (data.appConfig && data.appConfig.dailyCap) || 0 });
       }
       const b = JSON.parse(await readBody(req) || '{}');
+      if (u.pathname === '/api/admin/claims' && req.method === 'GET') {
+        normalizeData();
+        return json(res, 200, { ok: true, claims: data.claims.slice(-200).reverse(), pending: data.claims.filter((c) => c.status === 'pending').length });
+      }
+      if (u.pathname === '/api/admin/claims/issue') {
+        normalizeData();
+        const cl = data.claims.find((c) => c.id === String(b.id || ''));
+        if (!cl) return json(res, 404, { ok: false, error: '申请不存在' });
+        if (cl.status === 'issued') return json(res, 200, { ok: true, card: cl.cardKey });
+        const key = genKey();
+        data.cards.push({ key, note: '小红书订单 ' + cl.orderNo, createdAt: new Date().toISOString(), activatedAt: null, expiresAt: null, deviceId: null, prevDeviceId: null, deviceRotatedAt: 0, shareSuspect: false, lastCurrentIp: null, status: 'active', useCount: 0, lastUsedAt: null });
+        { const gb = dayBucket(dayKeyOf(Date.now())); gb.generated += 1; data.totals.generated += 1; }
+        cl.status = 'issued'; cl.cardKey = key; cl.decidedAt = new Date().toISOString();
+        saveData(data);
+        return json(res, 200, { ok: true, card: key });
+      }
+      if (u.pathname === '/api/admin/claims/reject') {
+        normalizeData();
+        const cl = data.claims.find((c) => c.id === String(b.id || ''));
+        if (cl && cl.status === 'pending') { cl.status = 'rejected'; cl.decidedAt = new Date().toISOString(); saveData(data); }
+        return json(res, 200, { ok: true });
+      }
       if (u.pathname === '/api/admin/generate') {
         const keys = []; const n = Math.min(200, Math.max(1, +b.count || 1));
         for (let i = 0; i < n; i++) { const key = genKey(); data.cards.push({ key, note: String(b.note || '').slice(0, 200), createdAt: new Date().toISOString(), activatedAt: null, expiresAt: null, deviceId: null, prevDeviceId: null, deviceRotatedAt: 0, shareSuspect: false, lastCurrentIp: null, status: 'active', useCount: 0, lastUsedAt: null }); keys.push(key); }
