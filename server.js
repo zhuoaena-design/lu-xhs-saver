@@ -15,6 +15,14 @@
 //    XHS_CACHE_OFF=1 可关）；②评论抽取（页面路线从 __INITIAL_STATE__ 里按形状找评论数组，含楼中楼，
 //    按点赞降序取前 20，评论图一律 originUrl 原图）；③笔记元数据 meta（发布时间/点赞/收藏/评论/分享数，
 //    双路线 tolerant 抽取，合并时 TikHub 非空优先）。
+// v4.6 改动（成本保命版，Jn 定 ¥25.9 不变）：①页面优先——免费页面路线结果完整就直接交付，
+//    TikHub 只在页面失败/不完整时兜底（原图/原画/实况/评论全出自页面数据，画质口径不变）；
+//    ②每卡每月付费预算（appConfig.paidBudgetRmb，默认 ¥1.5，按钱封顶，TikHub 涨价也击穿不了；
+//    年付费成本 ≤ ¥18 < 售价 ¥25.9）；③每卡每日总解析上限（appConfig.dailyCap，默认 200，
+//    防搬运与服务器 IP 被封；触发时的话术只讲平台风控/使用频繁/IP 环境，不提我们的上限——Jn 定。
+//    兜底超限时页面结果照常交付，页面也失败才报错（不向买家提预算）；
+//    ④买家文案净化（Jn 通用话术纪律，与 LU ytfix21 同款）：解析失败只回净化文案，
+//    上游原始报错只进后台失败列表；通道名/成本/服务器位置等内部细节绝不出现在买家可见处。
 // v4.5 改动：经营记账 + 看板后台。①每次解析记一笔账（实际 TikHub 调用数×单价、耗时、成败、
 // 命中缓存、热门帖子），按天聚合存 data.usage（保留 35 天）+ data.totals 累计；激活/发卡也入账，
 // 营收估算 = 新激活 × appConfig.priceRmb（默认 25.9，后台可改）。②TikHub 余额走官方
@@ -83,6 +91,8 @@ function normalizeData() {
   if (!Array.isArray(data.cards)) data.cards = [];
   if (!data.appConfig || typeof data.appConfig !== 'object') data.appConfig = { latestVer: 0, updateNote: '', updateUrl: '' };
   if (data.appConfig.priceRmb === undefined) data.appConfig.priceRmb = 25.9;
+  if (data.appConfig.paidBudgetRmb === undefined) data.appConfig.paidBudgetRmb = 1.5;
+  if (data.appConfig.dailyCap === undefined) data.appConfig.dailyCap = 200;
   if (!data.usage || typeof data.usage !== 'object') data.usage = {};
   if (!data.totals || typeof data.totals !== 'object') data.totals = { parses: 0, success: 0, fail: 0, cost: 0, cacheHits: 0, cacheSaved: 0, activations: 0, revenue: 0, generated: 0, cacheEntries: 0, msTotal: 0 };
   // 更新口令的本地轮换密钥（LU 的口令由更新中心发布；本产品更新中心条目未建，先用同一 30 分钟轮换规则本地生成）
@@ -176,6 +186,18 @@ const COST_IMAGE_CALL = parseFloat(process.env.XHS_COST_IMAGE_CALL || '0.1');
 const COST_VIDEO_CALL = parseFloat(process.env.XHS_COST_VIDEO_CALL || '0.1');
 const USD_CNY = parseFloat(process.env.USD_CNY || '7.2');
 function dayKeyOf(ts) { try { return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(ts || Date.now())); } catch { return new Date(ts || Date.now()).toISOString().slice(0, 10); } }
+// v4.6：每卡付费预算按自然月（Asia/Shanghai）滚动清零；每日总解析数按自然日滚动清零
+function monthKeyOf(ts) { return dayKeyOf(ts).slice(0, 7); }
+function rollCardMonth(card) {
+  const mk = monthKeyOf(Date.now());
+  if (card.paidMonth !== mk) { card.paidMonth = mk; card.paidSpent = 0; }
+  if (typeof card.paidSpent !== 'number' || !(card.paidSpent >= 0)) card.paidSpent = 0;
+}
+function rollCardDay(card) {
+  const dk = dayKeyOf(Date.now());
+  if (card.dayKey !== dk) { card.dayKey = dk; card.dayCount = 0; }
+  if (typeof card.dayCount !== 'number' || !(card.dayCount >= 0)) card.dayCount = 0;
+}
 function dayBucket(key) {
   normalizeData();
   if (!data.usage[key]) data.usage[key] = { parses: 0, success: 0, fail: 0, users: {}, tikhubCalls: 0, cost: 0, cacheHits: 0, cacheSaved: 0, activations: 0, revenue: 0, generated: 0, msTotal: 0, failures: [], hot: {} };
@@ -439,6 +461,14 @@ function noteIdFromUrl(s) { const m = String(s || '').match(/(?:discovery\/item|
 
 // ---------- TikHub 路线 ----------
 async function tikhub(p, ctx) {
+  // v4.6 付费预算闸门：这张卡本月付费已达 appConfig.paidBudgetRmb 就不再花钱（按钱封顶，先算后调）
+  const callCostYuan = String(p).includes('get_video_note_detail') ? COST_VIDEO_CALL : COST_IMAGE_CALL;
+  if (ctx && ctx.card && !FREE_TEST) {
+    rollCardMonth(ctx.card);
+    const budget = Number((data.appConfig && data.appConfig.paidBudgetRmb) || 0);
+    if (ctx.card.paidSpent + callCostYuan > budget + 1e-9) { ctx.budgetBlocked = true; return null; }
+    ctx.card.paidSpent = Math.round((ctx.card.paidSpent + callCostYuan) * 1000) / 1000;
+  }
   if (ctx && Array.isArray(ctx.calls)) ctx.calls.push(p);
   const r = await fetch(TIKHUB_BASE + p, { headers: { 'Authorization': 'Bearer ' + TIKHUB_KEY, 'Accept': 'application/json' } });
   const d = await r.json().catch(() => null);
@@ -570,6 +600,7 @@ async function parseViaPage(url) {
     images,
     video,
     videoOrigin,
+    noteType: String(note.type || ''),
     meta: extractMetaFrom(note),
     comments: extractComments(state),
     noteId: noteIdFromUrl(finalUrl) || String(note.noteId || note.id || '') || null,
@@ -670,6 +701,17 @@ function mergeResults(page, tik, url) {
   };
 }
 
+function pageComplete(pg) {
+  if (!pg) return false;
+  const imgs = Array.isArray(pg.images) ? pg.images : [];
+  if (!imgs.length && !pg.video && !pg.videoOrigin) return false;         // 没有任何媒体
+  if (pg.noteType === 'video' && !pg.video) return false;                 // 视频帖必须有转码流（原画只是加分项，音频/高清档都靠它）
+  if (imgs.some((im) => im.live && !im.liveStream)) return false;         // 实况图缺动态配对
+  const t = pg.text || {};
+  if (!t.title && !t.body) return false;                                  // 文案全空
+  return true;
+}
+
 async function parseNote(url, ctx) {
   // v4.4 缓存：长链直接按 noteId 查；短链先走免费页面路线拿到 noteId 再查——命中就跳过 TikHub 付费调用
   let noteId = noteIdFromUrl(url);
@@ -684,9 +726,20 @@ async function parseNote(url, ctx) {
     const c = await cacheGet(noteId);
     if (c) { console.log('[xhs] cache hit ' + noteId); return Object.assign({}, c, { cached: true }); }
   }
+  // v4.6 页面优先：免费路线结果完整就直接交付，TikHub 一次不调
+  if (pageComplete(page)) {
+    const merged = mergeResults(page, null, url);
+    if (merged.media.length) {
+      merged.noteId = noteId;
+      console.log('[xhs] route=page-only images=' + merged.stats.images + ' videos=' + merged.stats.videos + ' livePairs=' + merged.stats.livePairs + ' comments=' + (merged.comments ? merged.comments.length : 0));
+      if (noteId) cacheSet(noteId, merged).catch(() => {});
+      return merged;
+    }
+  }
   if (TIKHUB_KEY) {
     try { tik = await parseViaTikhub(url, ctx); } catch (e) { lastErr = e; console.log('[xhs] route=tikhub failed: ' + (e && e.message)); }
   }
+  if (ctx && ctx.budgetBlocked) console.log('[xhs] tikhub skipped/blocked by monthly paid budget');
   if (tik && tik.noteId && !noteId) noteId = tik.noteId;
   if (!page && !tik) throw lastErr || new Error('解析失败');
   const merged = mergeResults(page, tik, url);
@@ -754,7 +807,7 @@ details.card summary::-webkit-details-marker{display:none}
 <details class="card"><summary>🔥 今日热门帖子</summary><div id="hotBox" style="margin-top:10px">加载中…</div></details>
 <details class="card"><summary>⚠️ 今日失败记录</summary><div id="failBox" style="margin-top:10px">加载中…</div></details>
 <details class="card"><summary>⚙️ 版本 / 更新 / 定价</summary>
-<p style="margin-top:10px">latestVer <input id="cfgVer" type="number" step="0.1" style="width:80px"> 更新说明 <input id="cfgNote" style="width:240px"> 更新链接 <input id="cfgUrl" style="width:240px"> 年卡售价 ¥ <input id="cfgPrice" type="number" step="0.1" style="width:80px"> <button onclick="saveCfg()">保存</button> <span id="cfgTip"></span></p>
+<p style="margin-top:10px">latestVer <input id="cfgVer" type="number" step="0.1" style="width:80px"> 更新说明 <input id="cfgNote" style="width:240px"> 更新链接 <input id="cfgUrl" style="width:240px"> 年卡售价 ¥ <input id="cfgPrice" type="number" step="0.1" style="width:80px"> 每卡月付费预算 ¥ <input id="cfgBudget" type="number" step="0.1" style="width:80px"> 每卡日解析上限 <input id="cfgCap" type="number" step="1" style="width:80px"> <button onclick="saveCfg()">保存</button> <span id="cfgTip"></span></p>
 </details>
 </div>
 <script>
@@ -774,12 +827,12 @@ cacheBox.innerHTML='今日命中 <b>'+t.cacheHits+'</b> 次 · 命中率 <b>'+(t
 let mx=1;for(const s of d.series7)mx=Math.max(mx,s.parses);
 trendBox.innerHTML='<table><tr><th>日期</th><th>人次</th><th></th><th>新激活</th><th>成本</th><th>营收</th></tr>'+d.series7.map(function(s){return '<tr><td>'+s.date+'</td><td>'+s.parses+'</td><td style="width:40%"><span class="bar" style="width:'+Math.round(s.parses/mx*100)+'%"></span></td><td>'+s.activations+'</td><td>'+fy(s.cost)+'</td><td>'+fy(s.revenue)+'</td></tr>'}).join('')+'</table>';
 cardMeta.textContent='共 '+d.cards.total+' 张 · 已激活 '+d.cards.activated+' 张 · 未来 7 天到期 '+d.cards.expiring7+' 张';
-topCostBox.innerHTML=d.cards.topCost.length?('<table><tr><th>卡密</th><th>备注</th><th>累计成本</th><th>使用次数</th><th>最近使用</th></tr>'+d.cards.topCost.map(function(c){return '<tr><td>'+esc(c.key)+(c.shareSuspect?' ⚠️疑似分享':'')+'</td><td>'+esc(c.note||'')+'</td><td>'+fy(c.cost)+'</td><td>'+c.useCount+'</td><td>'+esc(String(c.lastUsedAt||'-').slice(0,16).replace('T',' '))+'</td></tr>'}).join('')+'</table>'):'暂无数据（部署后从新解析开始累计）';
+topCostBox.innerHTML=d.cards.topCost.length?('<table><tr><th>卡密</th><th>备注</th><th>累计成本</th><th>本月付费</th><th>今日次数</th><th>使用次数</th><th>最近使用</th></tr>'+d.cards.topCost.map(function(c){return '<tr><td>'+esc(c.key)+(c.shareSuspect?' ⚠️疑似分享':'')+'</td><td>'+esc(c.note||'')+'</td><td>'+fy(c.cost)+'</td><td>'+fy(c.monthSpent||0)+'</td><td>'+(c.dayCount||0)+'</td><td>'+c.useCount+'</td><td>'+esc(String(c.lastUsedAt||'-').slice(0,16).replace('T',' '))+'</td></tr>'}).join('')+'</table>'):'暂无数据（部署后从新解析开始累计）';
 hotBox.innerHTML=d.hot.length?('<table><tr><th>帖子</th><th>今日被存</th></tr>'+d.hot.map(function(h){return '<tr><td>'+esc(h.title||h.id)+'</td><td>'+h.n+' 次</td></tr>'}).join('')+'</table>'):'今天还没有解析记录';
 failBox.innerHTML=t.failures.length?('<table><tr><th>时间</th><th>卡密</th><th>原因</th></tr>'+t.failures.map(function(f){return '<tr><td>'+esc(String(f.t).slice(11,19))+'</td><td>'+esc(f.card||'')+'</td><td>'+esc(f.err||'')+'</td></tr>'}).join('')+'</table>'):'今天没有失败记录 🎉';
 }
-async function loadCfg(){const d=await api('/api/admin/app-config');if(d.ok&&d.config){cfgVer.value=d.config.latestVer||0;cfgNote.value=d.config.updateNote||'';cfgUrl.value=d.config.updateUrl||'';cfgPrice.value=d.config.priceRmb||25.9}}
-async function saveCfg(){const d=await api('/api/admin/app-config',{method:'POST',body:JSON.stringify({latestVer:parseFloat(cfgVer.value)||0,updateNote:cfgNote.value,updateUrl:cfgUrl.value.trim(),priceRmb:parseFloat(cfgPrice.value)||25.9})});cfgTip.textContent=d.ok?'已保存 ✅':'保存失败'}
+async function loadCfg(){const d=await api('/api/admin/app-config');if(d.ok&&d.config){cfgVer.value=d.config.latestVer||0;cfgNote.value=d.config.updateNote||'';cfgUrl.value=d.config.updateUrl||'';cfgPrice.value=d.config.priceRmb||25.9;cfgBudget.value=(d.config.paidBudgetRmb!==undefined?d.config.paidBudgetRmb:1.5);cfgCap.value=(d.config.dailyCap!==undefined?d.config.dailyCap:200)}}
+async function saveCfg(){const d=await api('/api/admin/app-config',{method:'POST',body:JSON.stringify({latestVer:parseFloat(cfgVer.value)||0,updateNote:cfgNote.value,updateUrl:cfgUrl.value.trim(),priceRmb:parseFloat(cfgPrice.value)||25.9,paidBudgetRmb:parseFloat(cfgBudget.value)||0,dailyCap:parseInt(cfgCap.value)||0})});cfgTip.textContent=d.ok?'已保存 ✅':'保存失败'}
 async function gen(){const d=await api('/api/admin/generate',{method:'POST',body:JSON.stringify({count:+n.value,note:note.value})});if(d.ok){newKeys.textContent=d.keys.join('\\n');refresh();loadStats()}else alert(d.error||'生成失败')}
 async function refresh(){const d=await api('/api/admin/cards'+(q.value?'?q='+encodeURIComponent(q.value):''));if(!d.ok){list.innerHTML='未登录';return}
 list.innerHTML='<table><tr><th>卡密</th><th>备注</th><th>状态</th><th>激活</th><th>到期</th><th>剩余</th><th>次数</th><th>累计成本</th><th>操作</th></tr>'+d.cards.map(function(c){var st=c.status==='revoked'?'已作废':(!c.activatedAt?'未激活':(c.daysLeft===0?'已过期':'使用中'))+(c.shareSuspect?' ⚠️疑似分享':'');return '<tr><td>'+esc(c.key)+'</td><td>'+esc(c.note||'')+'</td><td>'+st+'</td><td>'+esc(c.activatedAt||'-')+'</td><td>'+esc(c.expiresAt||'-')+'</td><td>'+(c.daysLeft==null?'-':c.daysLeft+'天')+'</td><td>'+(c.useCount||0)+'</td><td>'+fy(c.costTotal||0)+'</td><td><button class="ghost" onclick="rev(\\''+c.key+'\\')">'+(c.status==='revoked'?'恢复':'作废')+'</button> '+(c.activatedAt&&c.deviceId?'<button class="ghost" onclick="unb(\\''+c.key+'\\')">解绑</button> ':'')+'<button class="ghost" onclick="del(\\''+c.key+'\\')">删除</button></td></tr>'}).join('')+'</table>'}
@@ -883,11 +936,18 @@ const server = http.createServer(async (req, res) => {
           return json(res, 426, { ok: false, error: '版本过旧，请更新后使用', latestVer: latestVer42, updateNote: (data.appConfig && data.appConfig.updateNote) || '', updateUrl: (data.appConfig && data.appConfig.updateUrl) || '', updateCode: await currentUpdateCode() });
         }
       }
+      // v4.6 每卡每日总解析上限（免费+付费都算，防搬运与服务器 IP 被封；后台 dailyCap 可改）
+      if (body.__card) {
+        rollCardDay(body.__card);
+        const cap = Number((data.appConfig && data.appConfig.dailyCap) || 200);
+        if (cap > 0 && body.__card.dayCount >= cap) { saveData(data); return json(res, 429, { ok: false, error: '⚠️ 触发小红书风控了：使用太频繁，平台把当前网络 IP 临时限制了，换个网络或晚点再试试' }); }
+        body.__card.dayCount++;
+      }
       const url = extractLink(body.url || body.text || '');
       if (!url) return json(res, 400, { ok: false, error: '没有找到链接' });
       if (!XHS_HOSTS.test(url)) return json(res, 422, { ok: false, error: '只支持小红书链接' });
       const t0 = Date.now();
-      const ctx = { calls: [] };
+      const ctx = { calls: [], card: body.__card || null };
       try {
         const result = await parseNote(url, ctx);
         // v4.2 分组返回：指令销售版可直接取 groups，省掉本地分类循环（逻辑藏服务器）
@@ -917,7 +977,8 @@ const server = http.createServer(async (req, res) => {
       } catch (e) {
         recordParse({ ok: false, card: body.__card || null, cardKey: body.__card ? body.__card.key : '', tikhubCalls: ctx.calls.length, cost: callCost(ctx.calls), ms: Date.now() - t0, error: e && e.message });
         saveData(data);
-        return json(res, 422, { ok: false, error: '解析失败：' + (e && e.message) });
+        // 买家侧只给净化文案（Jn 话术纪律：上游原始报错/内部细节绝不外露）；原始报错已记进上方 recordParse 的后台失败列表
+        return json(res, 422, { ok: false, error: '这个链接暂时没解析成功，可能是平台拦截或系统繁忙，请稍后重试，或换一条分享链接' });
       }
     }
 
@@ -945,7 +1006,7 @@ const server = http.createServer(async (req, res) => {
         if (req.method === 'GET') return json(res, 200, { ok: true, config: data.appConfig });
         if (req.method === 'POST') {
           const b = JSON.parse(await readBody(req) || '{}');
-          data.appConfig = { latestVer: Math.max(0, parseFloat(b.latestVer) || 0), updateNote: String(b.updateNote || '').slice(0, 1000), updateUrl: String(b.updateUrl || '').slice(0, 500), priceRmb: Math.max(0, parseFloat(b.priceRmb !== undefined ? b.priceRmb : data.appConfig.priceRmb) || 25.9) };
+          data.appConfig = { latestVer: Math.max(0, parseFloat(b.latestVer) || 0), updateNote: String(b.updateNote || '').slice(0, 1000), updateUrl: String(b.updateUrl || '').slice(0, 500), priceRmb: Math.max(0, parseFloat(b.priceRmb !== undefined ? b.priceRmb : data.appConfig.priceRmb) || 25.9), paidBudgetRmb: Math.max(0, parseFloat(b.paidBudgetRmb !== undefined ? b.paidBudgetRmb : data.appConfig.paidBudgetRmb) || 0), dailyCap: Math.max(0, parseInt(b.dailyCap !== undefined ? b.dailyCap : data.appConfig.dailyCap) || 0) };
           saveData(data);
           return json(res, 200, { ok: true, config: data.appConfig });
         }
@@ -960,9 +1021,9 @@ const server = http.createServer(async (req, res) => {
         const avgDailyCost = cost7 / 7;
         const runwayDays = bal.ok && avgDailyCost > 0 ? Math.floor(bal.rmb / avgDailyCost) : null;
         const expiring7 = data.cards.filter(c => c.activatedAt && c.status !== 'revoked' && daysLeftOf(c) !== null && daysLeftOf(c) <= 7).length;
-        const topCost = data.cards.filter(c => (c.costTotal || 0) > 0).sort((a, b) => (b.costTotal || 0) - (a.costTotal || 0)).slice(0, 10).map(c => ({ key: c.key, note: c.note || '', cost: c.costTotal, useCount: c.useCount || 0, lastUsedAt: c.lastUsedAt || null, shareSuspect: !!c.shareSuspect }));
+        const topCost = data.cards.filter(c => (c.costTotal || 0) > 0).sort((a, b) => (b.costTotal || 0) - (a.costTotal || 0)).slice(0, 10).map(c => ({ key: c.key, note: c.note || '', cost: c.costTotal, monthSpent: c.paidMonth === monthKeyOf(Date.now()) ? (c.paidSpent || 0) : 0, dayCount: c.dayKey === todayKey ? (c.dayCount || 0) : 0, useCount: c.useCount || 0, lastUsedAt: c.lastUsedAt || null, shareSuspect: !!c.shareSuspect }));
         const hot = Object.entries(tb.hot || {}).map(([id, v]) => ({ id, n: v.n, title: v.title || '' })).sort((a, b) => b.n - a.n).slice(0, 10);
-        return json(res, 200, { ok: true, today: { date: todayKey, users: Object.keys(tb.users || {}).length, parses: tb.parses || 0, success: tb.success || 0, fail: tb.fail || 0, successRate: tb.parses ? Math.round(tb.success / tb.parses * 1000) / 10 : null, avgMs: tb.success ? Math.round(tb.msTotal / tb.success) : null, tikhubCalls: tb.tikhubCalls || 0, cost: tb.cost || 0, cacheHits: tb.cacheHits || 0, cacheSaved: tb.cacheSaved || 0, cacheRate: tb.parses ? Math.round(tb.cacheHits / tb.parses * 1000) / 10 : null, activations: tb.activations || 0, generated: tb.generated || 0, revenue: tb.revenue || 0, profit: Math.round(((tb.revenue || 0) - (tb.cost || 0)) * 100) / 100, failures: tb.failures || [] }, totals: data.totals, series7: series, balance: bal, runwayDays, cards: { total: data.cards.length, activated: data.cards.filter(c => c.activatedAt).length, expiring7, topCost }, hot, priceRmb: (data.appConfig && data.appConfig.priceRmb) || 25.9 });
+        return json(res, 200, { ok: true, today: { date: todayKey, users: Object.keys(tb.users || {}).length, parses: tb.parses || 0, success: tb.success || 0, fail: tb.fail || 0, successRate: tb.parses ? Math.round(tb.success / tb.parses * 1000) / 10 : null, avgMs: tb.success ? Math.round(tb.msTotal / tb.success) : null, tikhubCalls: tb.tikhubCalls || 0, cost: tb.cost || 0, cacheHits: tb.cacheHits || 0, cacheSaved: tb.cacheSaved || 0, cacheRate: tb.parses ? Math.round(tb.cacheHits / tb.parses * 1000) / 10 : null, activations: tb.activations || 0, generated: tb.generated || 0, revenue: tb.revenue || 0, profit: Math.round(((tb.revenue || 0) - (tb.cost || 0)) * 100) / 100, failures: tb.failures || [] }, totals: data.totals, series7: series, balance: bal, runwayDays, cards: { total: data.cards.length, activated: data.cards.filter(c => c.activatedAt).length, expiring7, topCost }, hot, priceRmb: (data.appConfig && data.appConfig.priceRmb) || 25.9, paidBudgetRmb: (data.appConfig && data.appConfig.paidBudgetRmb) || 0, dailyCap: (data.appConfig && data.appConfig.dailyCap) || 0 });
       }
       const b = JSON.parse(await readBody(req) || '{}');
       if (u.pathname === '/api/admin/generate') {
