@@ -1,4 +1,5 @@
 // LU小红书保存助手 · 服务器 v4（零依赖 Node.js）
+// v4.9 改动：①新增 POST /api/diag/live 诊断口（凭有效卡调 TikHub App 通道，返回实况流结构与全响应音频字段深搜结果，排查实况声音/配对丢失）；②缓存实况完整性自愈：有实况静图却无动态配对的残缺结果不再入缓存、读到即作废重算（v4.8 只验空、验不出这种残缺）。
 // v4 = v2 双通道解析（与 server-v2.js 逐字保留）+ 镜像 LU 的卡密系统（独立存储，见下方「卡密系统」段）。
 // 只做小红书：POST /api/parse {url} -> {ok, platform:'xiaohongshu', media, text, stats}
 // v2 改动（针对 v1 线上实测的三个问题）：
@@ -472,11 +473,15 @@ async function cacheGet(id) {
     // v4.8：读缓存验内容——空结果（无媒体、或文案标题正文全空）一律当未命中，重新现算并覆盖
     const r = e.result;
     if (!Array.isArray(r.media) || !r.media.length || !r.text || (!r.text.title && !r.text.body)) return null;
+    // v4.9：实况完整性自愈——有实况静图却没有一条动态配对的结果是残缺的（多为兜底路线丢的），当未命中重算
+    if (r.media.some((m) => m && m.type === 'image' && m.live) && !r.media.some((m) => m && m.role === 'live_video')) return null;
     return r;
   } catch { return null; }
 }
 async function cacheSet(id, result) {
   if (CACHE_OFF || !id || !result || !Array.isArray(result.media) || !result.media.length) return;
+  // v4.9：残缺实况结果不入缓存（有实况静图、无动态配对）
+  if (result.media.some((m) => m && m.type === 'image' && m.live) && !result.media.some((m) => m && m.role === 'live_video')) return;
   const raw = JSON.stringify({ t: Date.now(), result });
   try { if (data.totals) data.totals.cacheEntries = (data.totals.cacheEntries || 0) + 1; } catch {}
   try {
@@ -1253,6 +1258,65 @@ const server = http.createServer(async (req, res) => {
       touchCardMeta(v.card, { ip: cIp, model: cModel, os: cOs });
       if (dirty) saveData(data);
       return json(res, 200, out);
+    }
+
+    // ---------- v4.9 诊断：App 通道实况流结构（凭有效卡调用；供 Muse 排查实况声音/配对问题） ----------
+    if (req.method === 'POST' && u.pathname === '/api/diag/live') {
+      const body = JSON.parse(await readBody(req) || '{}');
+      let card = null;
+      if (!FREE_TEST) {
+        normalizeData();
+        const v = validateCard(body, clientIpOf(req));
+        if (v.error) return json(res, v.code, { ok: false, error: v.error });
+        if (!v.card.activatedAt) return json(res, 403, { ok: false, error: '卡密尚未激活' });
+        card = v.card;
+      }
+      const url = extractLink(body.url || body.text || '');
+      if (!url) return json(res, 400, { ok: false, error: '没有找到链接' });
+      if (!XHS_HOSTS.test(url)) return json(res, 422, { ok: false, error: '只支持小红书链接' });
+      if (!TIKHUB_KEY) return json(res, 503, { ok: false, error: 'no tikhub key' });
+      const ctx = { calls: [], card };
+      try {
+        const d = await tikhub('/api/v1/xiaohongshu/app_v2/get_image_note_detail?share_text=' + encodeURIComponent(url), ctx);
+        const note = xhsNote(d);
+        if (!note) return json(res, 200, { ok: false, error: 'tikhub returned no note', calls: ctx.calls });
+        const items = Array.isArray(note.images_list) ? note.images_list : (Array.isArray(note.imageList) ? note.imageList : []);
+        const pick = (s) => ({ desc: s.streamDesc || s.stream_desc || null, type: s.streamType || s.stream_type || null, w: s.width || null, h: s.height || null, vol: (s.volume !== undefined ? s.volume : null), aBit: (s.audioBitrate !== undefined ? s.audioBitrate : (s.audio_bitrate !== undefined ? s.audio_bitrate : null)), aDur: (s.audioDuration !== undefined ? s.audioDuration : (s.audio_duration !== undefined ? s.audio_duration : null)), aCh: (s.audioChannels !== undefined ? s.audioChannels : (s.audio_channels !== undefined ? s.audio_channels : null)), hasUrl: !!(s.masterUrl || s.master_url || (Array.isArray(s.backupUrls) && s.backupUrls[0]) || (Array.isArray(s.backup_urls) && s.backup_urls[0])) });
+        const itemSumm = [];
+        for (const im of items.slice(0, 3)) {
+          if (!im) continue;
+          const e = { keys: Object.keys(im), liveFlag: !!(im.livePhoto || im.live_photo || im.live), stream: null, extra: {} };
+          if (im.stream && typeof im.stream === 'object') {
+            e.stream = {};
+            for (const [b, arr] of Object.entries(im.stream)) {
+              if (Array.isArray(arr) && arr.length) e.stream[b] = arr.slice(0, 2).map(pick);
+            }
+          }
+          for (const k of Object.keys(im)) {
+            if (k === 'stream' || k === 'images_list') continue;
+            if (/video|live|stream|audio|sound|music/i.test(k)) {
+              const val = im[k];
+              e.extra[k] = (val && typeof val === 'object') ? { subkeys: Object.keys(val).slice(0, 20) } : val;
+            }
+          }
+          itemSumm.push(e);
+        }
+        // 全响应深搜：所有 streamDesc / 最大 audioBitrate / stream 对象计数
+        const deep = { descs: {}, maxAudioBitrate: 0, streamObjects: 0, audioKeys: 0 };
+        (function walk(o, depth) {
+          if (!o || typeof o !== 'object' || depth > 14) return;
+          if (o.stream && typeof o.stream === 'object' && !Array.isArray(o.stream)) deep.streamObjects++;
+          for (const [k, val] of Object.entries(o)) {
+            if ((k === 'streamDesc' || k === 'stream_desc') && typeof val === 'string') deep.descs[val] = (deep.descs[val] || 0) + 1;
+            if ((k === 'audioBitrate' || k === 'audio_bitrate') && typeof val === 'number' && val > deep.maxAudioBitrate) deep.maxAudioBitrate = val;
+            if (/audio/i.test(k)) deep.audioKeys++;
+            walk(val, depth + 1);
+          }
+        })(d, 0);
+        return json(res, 200, { ok: true, noteType: String(note.type || ''), itemCount: items.length, items: itemSumm, deep, calls: ctx.calls });
+      } catch (e) {
+        return json(res, 200, { ok: false, error: String((e && e.message) || e), calls: ctx.calls });
+      }
     }
 
     // ---------- 解析（v2 双通道；v4 起先验卡，XHS_FREE_TEST=1 时跳过） ----------
