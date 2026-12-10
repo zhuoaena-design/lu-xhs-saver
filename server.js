@@ -1,4 +1,5 @@
 // LU小红书保存助手 · 服务器 v4（零依赖 Node.js）
+// v4.10.4 改动：合并去重修复——页面/TikHub 两条路线的 fileId 形态不一致（前缀差异）导致有声升级合并时同一张图重复交付（实测 14 图变 28 图、9 对变 18 对）；去重键改为取 fileId 最后一段；缓存命名空间 v2→v3，作废已被双份结果污染的缓存条目。
 // v4.10.3 改动：隐私政策页压缩版（Jn 2026-12-10：不想让同行从政策页看懂做法照抄）——一、二两节合并为一段「数据说明」，只保留苹果强制披露的数据类别（卡号/设备标识/内容链接）与用途，删去 IG 登录会话、服务器换链等全部实现细节；其余各节保留。含 v4.10.2 的全部复核结论。
 // v4.10.2 改动：隐私政策页全页复核重写（Jn 2026-12-10 要求：不止圈注两处、表达要严谨）——按 App 代码实测行为逐条核对：实况生成全程本机处理不联网；App 真正发送的只有 IG 高清流程里的卡号与帖子音视频地址（发往服务器换合并下载链接），设备标识是配套快捷指令发送的、文中已分清主体；删去无实现承诺的“App 内提示告知”、SDK/Bundle ID 等内部术语与“我们的服务器”类对内口径。含 v4.10.1 的两处修改。
 // v4.10.1 改动：隐私政策页两处措辞改面向用户表述（Jn 2026-12-10 圈注）：删去内部防共享说明（原“防止卡号被转卖共享”）与对内口径的“不上传到我们的服务器”，事实不变、只换说法。
@@ -496,7 +497,7 @@ async function cacheGet(id) {
   if (CACHE_OFF || !id) return null;
   try {
     let raw = null;
-    if (USE_REDIS && redisReady) raw = await redisCmd(['GET', 'lu-xhs-saver:cache:v2:' + id]);
+    if (USE_REDIS && redisReady) raw = await redisCmd(['GET', 'lu-xhs-saver:cache:v3:' + id]);
     else if (memCache.has(id)) raw = memCache.get(id);
     if (!raw) return null;
     const e = JSON.parse(raw);
@@ -516,7 +517,7 @@ async function cacheSet(id, result) {
   const raw = JSON.stringify({ t: Date.now(), result });
   try { if (data.totals) data.totals.cacheEntries = (data.totals.cacheEntries || 0) + 1; } catch {}
   try {
-    if (USE_REDIS && redisReady) await redisCmd(['SET', 'lu-xhs-saver:cache:v2:' + id, raw]);
+    if (USE_REDIS && redisReady) await redisCmd(['SET', 'lu-xhs-saver:cache:v3:' + id, raw]);
     else memCache.set(id, raw);
   } catch {}
 }
@@ -681,11 +682,15 @@ async function parseViaPage(url) {
 function mergeResults(page, tik, url) {
   const byId = new Map();
   const order = [];
+  // v4.10.4：两条路线的 fileId 形态不同（页面带 notes_pre_post/ 等目录前缀，TikHub 是裸 id），
+  // 直接按 fileId 去重会把同一张图当两张（小熊笔记实测 14 张变 28 张、9 对实况变 18 对）。去重键统一取最后一段。
+  const keyOf = (img) => String(img.fileId || '').split('/').pop();
   const addImage = (img, fromTik) => {
-    const prev = byId.get(img.fileId);
+    const key = keyOf(img);
+    const prev = byId.get(key);
     if (!prev) {
-      byId.set(img.fileId, img);
-      order.push(img.fileId);
+      byId.set(key, img);
+      order.push(key);
       return;
     }
     // 同一张图两条路线都有：以先到的（页面路线先入）为准，互相补缺
