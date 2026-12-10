@@ -1,4 +1,5 @@
 // LU小红书保存助手 · 服务器 v4（零依赖 Node.js）
+// v4.10.6 改动：①activate/check/parse 三个指令消费的接口 ok 改为字符串 'true'/'false'——快捷指令把布尔 false 转文字不是 'false'（中文系统），失败闸门永远不触发、静默进空菜单（2026-12-11 真机实证）；改字符串后现有指令闸门直接生效、无需重签。②备注含 TEST 的测试卡免付费预算拦截（仍记账），避免测试烧完额度后兜底被关。③诊断口返回卡预算状态与 budgetBlocked，区分预算拦截与 TikHub 本身失败。背景：刚复制的新 xhslink 短链网页解析被跳回首页（新链为 App 深链、网页端暂不解析），免费页面路线对新链必失败，TikHub 兜底是实际主路径，成本模型待 Jn 定。
 // v4.10.5 改动：隐私页借鉴 AIO Downloader 隐私页的完整性结构补四处（事实均为本产品真实行为）：①网络地址短暂处理（安全/防滥用）与内容链接不长期保存；②用户查询/删除数据的权利；③新增「安全」一节；④未成年人/联系我们/变更顺延编号。仍保持 v4.10.3 的压缩风格，不写实现细节。
 // v4.10.4 改动：合并去重修复——页面/TikHub 两条路线的 fileId 形态不一致（前缀差异）导致有声升级合并时同一张图重复交付（实测 14 图变 28 图、9 对变 18 对）；去重键改为取 fileId 最后一段；缓存命名空间 v2→v3，作废已被双份结果污染的缓存条目。
 // v4.10.3 改动：隐私政策页压缩版（Jn 2026-12-10：不想让同行从政策页看懂做法照抄）——一、二两节合并为一段「数据说明」，只保留苹果强制披露的数据类别（卡号/设备标识/内容链接）与用途，删去 IG 登录会话、服务器换链等全部实现细节；其余各节保留。含 v4.10.2 的全部复核结论。
@@ -531,7 +532,7 @@ async function tikhub(p, ctx) {
   if (ctx && ctx.card && !FREE_TEST) {
     rollCardMonth(ctx.card);
     const budget = Number((data.appConfig && data.appConfig.paidBudgetRmb) || 1.5);
-    if (ctx.card.paidSpent + callCostYuan > budget + 1e-9) { ctx.budgetBlocked = true; return null; }
+    if (!/TEST/i.test(String(ctx.card.note || '')) && ctx.card.paidSpent + callCostYuan > budget + 1e-9) { ctx.budgetBlocked = true; return null; }
     ctx.card.paidSpent = Math.round((ctx.card.paidSpent + callCostYuan) * 1000) / 1000;
   }
   if (ctx && Array.isArray(ctx.calls)) ctx.calls.push(p);
@@ -1292,8 +1293,8 @@ const server = http.createServer(async (req, res) => {
       normalizeData();
       const card = findCard(b.card);
       const cIp = clientIpOf(req), cModel = typeof b.model === 'string' ? b.model : '', cOs = typeof b.os === 'string' ? b.os : '';
-      if (!card) return json(res, 404, { ok: false, error: '卡密不存在，请检查后重试' });
-      if (card.status === 'revoked') return json(res, 403, { ok: false, error: '该卡密已被作废，请联系卖家' });
+      if (!card) return json(res, 404, { ok: 'false', error: '卡密不存在，请检查后重试' });
+      if (card.status === 'revoked') return json(res, 403, { ok: 'false', error: '该卡密已被作废，请联系卖家' });
       if (!card.activatedAt) {
         card.activatedAt = new Date().toISOString();
         card.expiresAt = new Date(Date.now() + 365 * 86400000).toISOString();
@@ -1309,16 +1310,16 @@ const server = http.createServer(async (req, res) => {
         card.deviceId = b.deviceId || genDeviceId();
         card.prevDeviceId = null; card.deviceRotatedAt = Date.now(); card.shareSuspect = false; card.lastCurrentIp = null;
       } else if (b.deviceId && card.deviceId !== b.deviceId) {
-        return json(res, 403, { ok: false, error: '该卡密已绑定其他设备，一人一卡' });
+        return json(res, 403, { ok: 'false', error: '该卡密已绑定其他设备，一人一卡' });
       } else if (!b.deviceId) {
         // 防共享：已激活的卡只凭卡号不能再取回设备码，必须由卖家在后台解绑后才能重新激活
-        return json(res, 403, { ok: false, error: '该卡密已激活并绑定其他设备，如是本人换机/重装，请联系卖家解绑后重试' });
+        return json(res, 403, { ok: 'false', error: '该卡密已激活并绑定其他设备，如是本人换机/重装，请联系卖家解绑后重试' });
       }
       touchCardMeta(card, { ip: cIp, model: cModel, os: cOs });
       const v = validateCard(b, cIp);
-      if (v.error) return json(res, v.code, { ok: false, error: v.error, expiresAt: v.expiresAt, expireDate: v.expiresAt, daysLeft: v.daysLeft });
+      if (v.error) return json(res, v.code, { ok: 'false', error: v.error, expiresAt: v.expiresAt, expireDate: v.expiresAt, daysLeft: v.daysLeft });
       saveData(data);
-      return json(res, 200, { ok: true, deviceId: card.deviceId, activatedAt: card.activatedAt, expiresAt: card.expiresAt, expireDate: card.expiresAt, daysLeft: daysLeftOf(card), message: `激活成功，年卡剩余 ${daysLeftOf(card)} 天` });
+      return json(res, 200, { ok: 'true', deviceId: card.deviceId, activatedAt: card.activatedAt, expiresAt: card.expiresAt, expireDate: card.expiresAt, daysLeft: daysLeftOf(card), message: `激活成功，年卡剩余 ${daysLeftOf(card)} 天` });
     }
 
     // ---------- 卡密：校验 + 版本硬门（镜像 LU /api/check 语义） ----------
@@ -1327,10 +1328,10 @@ const server = http.createServer(async (req, res) => {
       normalizeData();
       const cIp = clientIpOf(req), cModel = typeof b.model === 'string' ? b.model : '', cOs = typeof b.os === 'string' ? b.os : '';
       const v = validateCard(b, cIp);
-      if (v.error) return json(res, v.code, { ok: false, error: v.error, daysLeft: v.daysLeft ?? null, expiresAt: v.expiresAt ?? null, expireDate: v.expiresAt ?? null });
-      if (!v.card.activatedAt) return json(res, 403, { ok: false, error: '卡密尚未激活，请先激活' });
+      if (v.error) return json(res, v.code, { ok: 'false', error: v.error, daysLeft: v.daysLeft ?? null, expiresAt: v.expiresAt ?? null, expireDate: v.expiresAt ?? null });
+      if (!v.card.activatedAt) return json(res, 403, { ok: 'false', error: '卡密尚未激活，请先激活' });
       // expireDate 是规格书 §1.3 的字段名，LU 代码用 expiresAt —— 两个都回，值相同（差异已记录）
-      const out = { ok: true, expiresAt: v.card.expiresAt, expireDate: v.card.expiresAt, daysLeft: daysLeftOf(v.card), latestVer: (data.appConfig && data.appConfig.latestVer) || 0, updateNote: (data.appConfig && data.appConfig.updateNote) || '', updateUrl: (data.appConfig && data.appConfig.updateUrl) || '', updateCode: await currentUpdateCode() };
+      const out = { ok: 'true', expiresAt: v.card.expiresAt, expireDate: v.card.expiresAt, daysLeft: daysLeftOf(v.card), latestVer: (data.appConfig && data.appConfig.latestVer) || 0, updateNote: (data.appConfig && data.appConfig.updateNote) || '', updateUrl: (data.appConfig && data.appConfig.updateUrl) || '', updateCode: await currentUpdateCode() };
       // 设备码轮换（仅 check、仅出示当前码时，与 LU 一致）：满 24 小时换新码，旧码降为宽限码，
       // 响应带 newDeviceId 让指令回写许可文件；宽限码自愈时也带 newDeviceId=当前码。
       let dirty = false;
@@ -1364,10 +1365,11 @@ const server = http.createServer(async (req, res) => {
       if (!XHS_HOSTS.test(url)) return json(res, 422, { ok: false, error: '只支持小红书链接' });
       if (!TIKHUB_KEY) return json(res, 503, { ok: false, error: 'no tikhub key' });
       const ctx = { calls: [], card };
+      const budgetInfo = card ? { paidSpent: card.paidSpent || 0, paidMonth: card.paidMonth || '', budgetRmb: Number((data.appConfig && data.appConfig.paidBudgetRmb) || 1.5), note: card.note || '' } : null;
       try {
         const d = await tikhub('/api/v1/xiaohongshu/app_v2/get_image_note_detail?share_text=' + encodeURIComponent(url), ctx);
         const note = xhsNote(d);
-        if (!note) return json(res, 200, { ok: false, error: 'tikhub returned no note', calls: ctx.calls });
+        if (!note) return json(res, 200, { ok: false, error: 'tikhub returned no note', calls: ctx.calls, budget: budgetInfo, budgetBlocked: !!ctx.budgetBlocked });
         const items = Array.isArray(note.images_list) ? note.images_list : (Array.isArray(note.imageList) ? note.imageList : []);
         const pick = (s) => ({ desc: s.streamDesc || s.stream_desc || null, type: s.streamType || s.stream_type || null, w: s.width || null, h: s.height || null, vol: (s.volume !== undefined ? s.volume : null), aBit: (s.audioBitrate !== undefined ? s.audioBitrate : (s.audio_bitrate !== undefined ? s.audio_bitrate : null)), aDur: (s.audioDuration !== undefined ? s.audioDuration : (s.audio_duration !== undefined ? s.audio_duration : null)), aCh: (s.audioChannels !== undefined ? s.audioChannels : (s.audio_channels !== undefined ? s.audio_channels : null)), hasUrl: !!(s.masterUrl || s.master_url || (Array.isArray(s.backupUrls) && s.backupUrls[0]) || (Array.isArray(s.backup_urls) && s.backup_urls[0])) });
         const itemSumm = [];
@@ -1404,9 +1406,9 @@ const server = http.createServer(async (req, res) => {
         let livePhotoSample = null;
         const firstLive49 = items.find((im) => im && (im.live_photo || im.livePhoto));
         if (firstLive49) { try { livePhotoSample = JSON.stringify(firstLive49.live_photo || firstLive49.livePhoto).slice(0, 6000); } catch {} }
-        return json(res, 200, { ok: true, noteType: String(note.type || ''), itemCount: items.length, items: itemSumm, deep, livePhotoSample, calls: ctx.calls });
+        return json(res, 200, { ok: true, noteType: String(note.type || ''), itemCount: items.length, items: itemSumm, deep, livePhotoSample, calls: ctx.calls, budget: budgetInfo, budgetBlocked: !!ctx.budgetBlocked });
       } catch (e) {
-        return json(res, 200, { ok: false, error: String((e && e.message) || e), calls: ctx.calls });
+        return json(res, 200, { ok: false, error: String((e && e.message) || e), calls: ctx.calls, budget: budgetInfo, budgetBlocked: !!ctx.budgetBlocked });
       }
     }
 
@@ -1416,8 +1418,8 @@ const server = http.createServer(async (req, res) => {
       if (!FREE_TEST) {
         normalizeData();
         const v = validateCard(body, clientIpOf(req));
-        if (v.error) return json(res, v.code, { ok: false, error: v.error, daysLeft: v.daysLeft ?? null });
-        if (!v.card.activatedAt) return json(res, 403, { ok: false, error: '卡密尚未激活，请先激活' });
+        if (v.error) return json(res, v.code, { ok: 'false', error: v.error, daysLeft: v.daysLeft ?? null });
+        if (!v.card.activatedAt) return json(res, 403, { ok: 'false', error: '卡密尚未激活，请先激活' });
         touchCardMeta(v.card, { ip: clientIpOf(req), model: typeof body.model === 'string' ? body.model : '', os: typeof body.os === 'string' ? body.os : '' });
         body.__card = v.card;
       }
@@ -1426,19 +1428,19 @@ const server = http.createServer(async (req, res) => {
       if (!FREE_TEST && latestVer42 > 1) {
         const ver42 = parseFloat(body.ver);
         if (!(ver42 >= latestVer42)) {
-          return json(res, 426, { ok: false, error: '版本过旧，请更新后使用', latestVer: latestVer42, updateNote: (data.appConfig && data.appConfig.updateNote) || '', updateUrl: (data.appConfig && data.appConfig.updateUrl) || '', updateCode: await currentUpdateCode() });
+          return json(res, 426, { ok: 'false', error: '版本过旧，请更新后使用', latestVer: latestVer42, updateNote: (data.appConfig && data.appConfig.updateNote) || '', updateUrl: (data.appConfig && data.appConfig.updateUrl) || '', updateCode: await currentUpdateCode() });
         }
       }
       // v4.6 每卡每日总解析上限（免费+付费都算，防搬运与服务器 IP 被封；后台 dailyCap 可改）
       if (body.__card) {
         rollCardDay(body.__card);
         const cap = Number((data.appConfig && data.appConfig.dailyCap) || 200);
-        if (cap > 0 && body.__card.dayCount >= cap) { saveData(data); return json(res, 429, { ok: false, error: '⚠️ 触发小红书风控了：使用太频繁，平台把当前网络 IP 临时限制了，换个网络或晚点再试试' }); }
+        if (cap > 0 && body.__card.dayCount >= cap) { saveData(data); return json(res, 429, { ok: 'false', error: '⚠️ 触发小红书风控了：使用太频繁，平台把当前网络 IP 临时限制了，换个网络或晚点再试试' }); }
         body.__card.dayCount++;
       }
       const url = extractLink(body.url || body.text || '');
-      if (!url) return json(res, 400, { ok: false, error: '没有找到链接' });
-      if (!XHS_HOSTS.test(url)) return json(res, 422, { ok: false, error: '只支持小红书链接' });
+      if (!url) return json(res, 400, { ok: 'false', error: '没有找到链接' });
+      if (!XHS_HOSTS.test(url)) return json(res, 422, { ok: 'false', error: '只支持小红书链接' });
       const t0 = Date.now();
       const ctx = { calls: [], card: body.__card || null };
       try {
@@ -1457,7 +1459,7 @@ const server = http.createServer(async (req, res) => {
           else if (m.role === 'video_origin') groups42.videoOrigin = m.url;
           else if (m.role === 'live_video') groups42.live.push({ image: imgByIdx42[m.livePair] || null, video: m.url });
         }
-        const resp = { ok: true, platform: 'xiaohongshu', media: result.media, groups: groups42, text: result.text, stats: result.stats, meta: result.meta || null, comments: result.comments || [], cached: !!result.cached };
+        const resp = { ok: 'true', platform: 'xiaohongshu', media: result.media, groups: groups42, text: result.text, stats: result.stats, meta: result.meta || null, comments: result.comments || [], cached: !!result.cached };
         if (body.__card) {
           body.__card.useCount++;
           body.__card.lastUsedAt = new Date().toISOString();
@@ -1473,7 +1475,7 @@ const server = http.createServer(async (req, res) => {
         recordParse({ ok: false, card: body.__card || null, cardKey: body.__card ? body.__card.key : '', tikhubCalls: ctx.calls.length, cost: callCost(ctx.calls), ms: Date.now() - t0, error: e && e.message });
         saveData(data);
         // 买家侧只给净化文案（Jn 话术纪律：上游原始报错/内部细节绝不外露）；原始报错已记进上方 recordParse 的后台失败列表
-        return json(res, 422, { ok: false, error: '这个链接暂时没解析成功，可能是平台拦截或系统繁忙，请稍后重试，或换一条分享链接' });
+        return json(res, 422, { ok: 'false', error: '这个链接暂时没解析成功，可能是平台拦截或系统繁忙，请稍后重试，或换一条分享链接' });
       }
     }
 
