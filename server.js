@@ -1,4 +1,5 @@
 // LU小红书保存助手 · 服务器 v4（零依赖 Node.js）
+// v4.10 改动：①TikHub/App 通道实况流提取修复——流不在条目 stream 字段里，而是藏在 live_photo 子结构中（v4.9 诊断实证：流描述 livephoto_r256_1080p_66_ios），normImage 新增深搜兜底；②实况有声升级——页面路线实况流为无声变体（音频字段全 0），App 通道流自带音频轨（实测 audioBitrate≈60kbps），页面完整但实况无声时多调一次 TikHub 拿有声配对，合并规则改为有声胜无声，预算拦住则照常交付无声版；③新增 GET /privacy 隐私政策页（LU Moment 提审用，内容与代码实际行为一致）；④诊断口增加 livePhotoSample（首个实况条目的 live_photo 原文样本）。
 // v4.9 改动：①新增 POST /api/diag/live 诊断口（凭有效卡调 TikHub App 通道，返回实况流结构与全响应音频字段深搜结果，排查实况声音/配对丢失）；②缓存实况完整性自愈：有实况静图却无动态配对的残缺结果不再入缓存、读到即作废重算（v4.8 只验空、验不出这种残缺）。
 // v4 = v2 双通道解析（与 server-v2.js 逐字保留）+ 镜像 LU 的卡密系统（独立存储，见下方「卡密系统」段）。
 // 只做小红书：POST /api/parse {url} -> {ok, platform:'xiaohongshu', media, text, stats}
@@ -317,6 +318,8 @@ function streamDims(s) {
   if (s.width) item.w = Number(s.width) || undefined;
   if (s.height) item.h = Number(s.height) || undefined;
   if (s.size) item.size = Number(s.size) || undefined;
+  const ab = Number(s.audioBitrate !== undefined ? s.audioBitrate : (s.audio_bitrate || 0));
+  if (ab > 0) item.audio = true;
   return item;
 }
 
@@ -370,14 +373,39 @@ function collectStreams(note) {
   return all;
 }
 
-// 路线内部统一形状：{ images:[{fileId,url,w,h,cover,live,liveStream:{url,w,h,size}|null}], video:{url,w,h,size}|null, text }
+// v4.10：在任意嵌套结构里深搜视频流对象（带 masterUrl/backupUrls 且带尺寸或流描述），返回候选数组
+function deepFindStreams(root) {
+  const found = [];
+  const seen = new Set();
+  const walk = (o, d) => {
+    if (!o || typeof o !== 'object' || d > 5 || seen.has(o)) return;
+    seen.add(o);
+    if (!Array.isArray(o)) {
+      const hasUrl = typeof o.masterUrl === 'string' || typeof o.master_url === 'string' || (Array.isArray(o.backupUrls) && !!o.backupUrls[0]) || (Array.isArray(o.backup_urls) && !!o.backup_urls[0]);
+      if (hasUrl && (o.width !== undefined || o.height !== undefined || o.streamDesc !== undefined || o.stream_desc !== undefined || o.size !== undefined)) found.push(o);
+    }
+    for (const k of Object.keys(o)) walk(o[k], d + 1);
+  };
+  walk(root, 0);
+  return found;
+}
+
+// 路线内部统一形状：{ images:[{fileId,url,w,h,cover,live,liveStream:{url,w,h,size,audio?}|null}], video:{url,w,h,size}|null, text }
 function normImage(orig, src) {
   const item = { fileId: orig.fileId, url: orig.url, cover: !!orig.cover, live: false, liveStream: null };
   if (src) {
     if (src.width) item.w = Number(src.width) || undefined;
     if (src.height) item.h = Number(src.height) || undefined;
     const st = src.stream && (Array.isArray(src.stream.h264) ? src.stream.h264 : null);
-    const best = st ? bestStream(st) : null;
+    let best = st ? bestStream(st) : null;
+    if (!best) {
+      // v4.10：TikHub/App 通道的实况流不在 stream 字段里，藏在 live_photo.media 等子结构中 — 深搜兜底
+      const lp = src.live_photo || src.livePhoto;
+      if (lp && typeof lp === 'object') {
+        const deep = deepFindStreams(lp);
+        if (deep.length) best = bestStream(deep);
+      }
+    }
     if (best) item.liveStream = streamDims(best);
     if (src.livePhoto || src.live_photo || item.liveStream) item.live = true;
   }
@@ -659,6 +687,7 @@ function mergeResults(page, tik, url) {
     }
     // 同一张图两条路线都有：以先到的（页面路线先入）为准，互相补缺
     if (!prev.liveStream && img.liveStream) prev.liveStream = img.liveStream;
+    else if (prev.liveStream && img.liveStream && !prev.liveStream.audio && img.liveStream.audio) prev.liveStream = img.liveStream; // v4.10：有声流胜无声流
     if (img.live) prev.live = true;
     if (prev.w === undefined && img.w !== undefined) prev.w = img.w;
     if (prev.h === undefined && img.h !== undefined) prev.h = img.h;
@@ -762,7 +791,18 @@ async function parseNote(url, ctx) {
   }
   // v4.6 页面优先：免费路线结果完整就直接交付，TikHub 一次不调
   if (pageComplete(page)) {
-    const merged = mergeResults(page, null, url);
+    // v4.10 实况有声升级：页面路线实况流是无声变体（音频字段全 0），App 通道同一帖的流自带音频轨。
+    // 帖子含实况且页面流全部无声时，多调一次 TikHub 拿有声配对（合并规则有声胜无声）；预算拦住或调用失败，照常交付无声版。
+    const pgImgs = Array.isArray(page.images) ? page.images : [];
+    const hasLive = pgImgs.some((im) => im.liveStream);
+    const hasAudioLive = pgImgs.some((im) => im.liveStream && im.liveStream.audio);
+    if (hasLive && !hasAudioLive && TIKHUB_KEY) {
+      try {
+        tik = await parseViaTikhub(url, ctx);
+        console.log('[xhs] sound-upgrade tikhub live=' + (tik ? tik.images.filter((i) => i.liveStream).length : 0) + ' audioLive=' + (tik ? tik.images.filter((i) => i.liveStream && i.liveStream.audio).length : 0));
+      } catch (e) { console.log('[xhs] route=tikhub(sound) failed: ' + (e && e.message)); }
+    }
+    const merged = mergeResults(page, tik, url);
     if (merged.media.length) {
       merged.noteId = noteId;
       console.log('[xhs] route=page-only images=' + merged.stats.images + ' videos=' + merged.stats.videos + ' livePairs=' + merged.stats.livePairs + ' comments=' + (merged.comments ? merged.comments.length : 0));
@@ -1111,12 +1151,55 @@ async function del(k){if(!confirm('永久删除这张卡？删了不能恢复。
 </script></body></html>`
 ;
 
+// ---------- v4.10 隐私政策页（LU Moment · App Store 提审必填公开链接，内容与 App 代码实际行为一致） ----------
+const PRIVACY_HTML = `<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LU Moment 隐私政策</title>
+<style>body{font-family:-apple-system,'PingFang SC','Microsoft YaHei',sans-serif;max-width:720px;margin:0 auto;padding:28px 20px 60px;color:#26221f;background:#fffaf4;line-height:1.75}h1{font-size:24px}h2{font-size:17px;margin-top:28px}p,li{font-size:15px;color:#4a423b}small{color:#8a7f74}</style></head>
+<body>
+<h1>LU Moment 隐私政策</h1>
+<p><small>最后更新：2026 年 12 月 10 日</small></p>
+<p>LU Moment（Bundle ID：com.yelan.lulive）是一款实况照片制作工具：把你选中的视频和静图配对，生成 iOS 系统认可的实况照片并存入你的相册。本政策按 App 的实际行为说明我们处理哪些数据。</p>
+<h2>一、你主动提供、仅保存在本机的数据</h2>
+<ul>
+<li>你在 App 内登录 Instagram 时输入的账号密码：只发送给 Instagram 官方（instagram.com），不经过、也不保存在我们的服务器。登录成功后产生的会话 Cookie 保存在本机系统浏览器数据区，用于读取你本人账号下帖子的高清视频地址；退出登录时会从本机清除。</li>
+<li>你从相册或文件选取的视频与图片：仅在本机处理（生成实况照片），不上传到我们的服务器。</li>
+</ul>
+<h2>二、发送到我们服务器的数据</h2>
+<ul>
+<li>卡号：用于验证你购买的 LU / LU小红书保存助手年卡是否有效、是否到期。</li>
+<li>生成实况照片所需的视频、音频文件地址（URL）：仅用于把音视频合成为一个可下载的文件，不保存你的账号信息。</li>
+<li>设备标识：服务器下发的设备码，用于把一张卡绑定到你的设备，防止卡号被转卖共享。</li>
+</ul>
+<h2>三、我们不收集的</h2>
+<p>不收集你的姓名、电话、通讯录、位置信息。不内置任何第三方广告 SDK 与数据分析 SDK；不向任何第三方出售、出租你的数据。</p>
+<h2>四、相册权限</h2>
+<p>App 只申请「相册添加」权限，用于把生成的实况照片存入相册；不读取你相册里的其他照片，除非你自己在 App 内选中某一段视频。</p>
+<h2>五、数据保存与删除</h2>
+<ul>
+<li>卡号与设备绑定记录保存在我们的服务器上，直至卡到期或你联系我们解绑。</li>
+<li>Instagram 会话 Cookie 只在本机，可随时在 App 内退出登录清除。</li>
+<li>实况照片生成后只存在于你的相册，删除照片即删除。</li>
+</ul>
+<h2>六、未成年人</h2>
+<p>本 App 不面向 13 岁以下儿童，不会有针对性地收集儿童信息。</p>
+<h2>七、联系我们</h2>
+<p>邮箱：Yelanxxoo@gmail.com<br>客服微信：Yelan516_</p>
+<h2>八、变更</h2>
+<p>政策变更时会在本页更新并注明日期；重大变更会通过 App 内提示告知。</p>
+</body></html>`;
+
 const server = http.createServer(async (req, res) => {
   try {
     const u = new URL(req.url, 'http://localhost');
     if (req.method === 'GET' && u.pathname === '/') {
       res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
       res.end('LU小红书保存助手 server ok');
+      return;
+    }
+    if (req.method === 'GET' && u.pathname === '/privacy') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(PRIVACY_HTML);
       return;
     }
     if (req.method === 'GET' && u.pathname === '/claim') {
@@ -1313,7 +1396,10 @@ const server = http.createServer(async (req, res) => {
             walk(val, depth + 1);
           }
         })(d, 0);
-        return json(res, 200, { ok: true, noteType: String(note.type || ''), itemCount: items.length, items: itemSumm, deep, calls: ctx.calls });
+        let livePhotoSample = null;
+        const firstLive49 = items.find((im) => im && (im.live_photo || im.livePhoto));
+        if (firstLive49) { try { livePhotoSample = JSON.stringify(firstLive49.live_photo || firstLive49.livePhoto).slice(0, 6000); } catch {} }
+        return json(res, 200, { ok: true, noteType: String(note.type || ''), itemCount: items.length, items: itemSumm, deep, livePhotoSample, calls: ctx.calls });
       } catch (e) {
         return json(res, 200, { ok: false, error: String((e && e.message) || e), calls: ctx.calls });
       }
