@@ -1,4 +1,5 @@
 // LU小红书保存助手 · 服务器 v4（零依赖 Node.js）
+// v4.10.7 改动：TikHub share_text 优先传完整分享文本（含口令/标题）而非裸链接——实测刚复制的新 xhslink 短链裸链接传 TikHub 返回 HTTP 400、页面路线被跳回首页，两条路都解析不了新链；完整分享文本待部署后用新链实测。parse 接口 body.text/body.url 原文透传到 parseNote；诊断口支持 rawText 原文透传。
 // v4.10.6 改动：①activate/check/parse 三个指令消费的接口 ok 改为字符串 'true'/'false'——快捷指令把布尔 false 转文字不是 'false'（中文系统），失败闸门永远不触发、静默进空菜单（2026-12-11 真机实证）；改字符串后现有指令闸门直接生效、无需重签。②备注含 TEST 的测试卡免付费预算拦截（仍记账），避免测试烧完额度后兜底被关。③诊断口返回卡预算状态与 budgetBlocked，区分预算拦截与 TikHub 本身失败。背景：刚复制的新 xhslink 短链网页解析被跳回首页（新链为 App 深链、网页端暂不解析），免费页面路线对新链必失败，TikHub 兜底是实际主路径，成本模型待 Jn 定。
 // v4.10.5 改动：隐私页借鉴 AIO Downloader 隐私页的完整性结构补四处（事实均为本产品真实行为）：①网络地址短暂处理（安全/防滥用）与内容链接不长期保存；②用户查询/删除数据的权利；③新增「安全」一节；④未成年人/联系我们/变更顺延编号。仍保持 v4.10.3 的压缩风格，不写实现细节。
 // v4.10.4 改动：合并去重修复——页面/TikHub 两条路线的 fileId 形态不一致（前缀差异）导致有声升级合并时同一张图重复交付（实测 14 图变 28 图、9 对变 18 对）；去重键改为取 fileId 最后一段；缓存命名空间 v2→v3，作废已被双份结果污染的缓存条目。
@@ -547,8 +548,8 @@ function xhsNote(data) {
   return (Array.isArray(arr) && arr[0] && Array.isArray(arr[0].note_list)) ? arr[0].note_list[0] : null;
 }
 
-async function parseViaTikhub(url, ctx) {
-  const q = 'share_text=' + encodeURIComponent(url);
+async function parseViaTikhub(shareText, ctx) {
+  const q = 'share_text=' + encodeURIComponent(shareText);
   const d1 = await tikhub('/api/v1/xiaohongshu/app_v2/get_image_note_detail?' + q, ctx);
   const note = xhsNote(d1);
   if (!note) throw new Error('小红书没有返回笔记内容');
@@ -598,7 +599,7 @@ async function parseViaTikhub(url, ctx) {
       title: typeof note.title === 'string' ? note.title : '',
       body: typeof note.desc === 'string' ? note.desc : '',
       author: (note.user && (note.user.nickname || note.user.nick_name)) || '',
-    }, url),
+    }, extractLink(shareText) || shareText),
   };
 }
 
@@ -785,7 +786,9 @@ function pageComplete(pg) {
   return true;
 }
 
-async function parseNote(url, ctx) {
+async function parseNote(url, ctx, rawText) {
+  // v4.10.7：TikHub share_text 优先传完整分享文本（含口令），新短链只传裸链接时上游 HTTP 400
+  const shareText = (rawText && String(rawText).includes(url)) ? String(rawText) : url;
   // v4.4 缓存：长链直接按 noteId 查；短链先走免费页面路线拿到 noteId 再查——命中就跳过 TikHub 付费调用
   let noteId = noteIdFromUrl(url);
   if (noteId) {
@@ -808,7 +811,7 @@ async function parseNote(url, ctx) {
     const hasAudioLive = pgImgs.some((im) => im.liveStream && im.liveStream.audio);
     if (hasLive && !hasAudioLive && TIKHUB_KEY) {
       try {
-        tik = await parseViaTikhub(url, ctx);
+        tik = await parseViaTikhub(shareText, ctx);
         console.log('[xhs] sound-upgrade tikhub live=' + (tik ? tik.images.filter((i) => i.liveStream).length : 0) + ' audioLive=' + (tik ? tik.images.filter((i) => i.liveStream && i.liveStream.audio).length : 0));
       } catch (e) { console.log('[xhs] route=tikhub(sound) failed: ' + (e && e.message)); }
     }
@@ -821,7 +824,7 @@ async function parseNote(url, ctx) {
     }
   }
   if (TIKHUB_KEY) {
-    try { tik = await parseViaTikhub(url, ctx); } catch (e) { lastErr = e; console.log('[xhs] route=tikhub failed: ' + (e && e.message)); }
+    try { tik = await parseViaTikhub(shareText, ctx); } catch (e) { lastErr = e; console.log('[xhs] route=tikhub failed: ' + (e && e.message)); }
   }
   if (ctx && ctx.budgetBlocked) console.log('[xhs] tikhub skipped/blocked by monthly paid budget');
   if (tik && tik.noteId && !noteId) noteId = tik.noteId;
@@ -1367,7 +1370,7 @@ const server = http.createServer(async (req, res) => {
       const ctx = { calls: [], card };
       const budgetInfo = card ? { paidSpent: card.paidSpent || 0, paidMonth: card.paidMonth || '', budgetRmb: Number((data.appConfig && data.appConfig.paidBudgetRmb) || 1.5), note: card.note || '' } : null;
       try {
-        const d = await tikhub('/api/v1/xiaohongshu/app_v2/get_image_note_detail?share_text=' + encodeURIComponent(url), ctx);
+        const d = await tikhub('/api/v1/xiaohongshu/app_v2/get_image_note_detail?share_text=' + encodeURIComponent(body.rawText ? String(body.rawText) : url), ctx);
         const note = xhsNote(d);
         if (!note) return json(res, 200, { ok: false, error: 'tikhub returned no note', calls: ctx.calls, budget: budgetInfo, budgetBlocked: !!ctx.budgetBlocked });
         const items = Array.isArray(note.images_list) ? note.images_list : (Array.isArray(note.imageList) ? note.imageList : []);
@@ -1444,7 +1447,7 @@ const server = http.createServer(async (req, res) => {
       const t0 = Date.now();
       const ctx = { calls: [], card: body.__card || null };
       try {
-        const result = await parseNote(url, ctx);
+        const result = await parseNote(url, ctx, String(body.text || body.url || ''));
         // v4.8：空结果断言——任何路径漏出空结果都在这里落成失败（净化文案 + 后台失败记录），不再静默空成功
         if (!result || !Array.isArray(result.media) || !result.media.length) throw new Error('没有解析到任何媒体');
         // v4.2 分组返回：指令销售版可直接取 groups，省掉本地分类循环（逻辑藏服务器）
