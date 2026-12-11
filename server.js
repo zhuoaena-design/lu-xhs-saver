@@ -1,4 +1,5 @@
 // LU小红书保存助手 · 服务器 v4（零依赖 Node.js）
+// v4.10.10 改动：App 门禁验签（LU Moment「LU 校验」动作 HMAC 签名，密钥在 App 二进制 + 服务器环境变量 APP_GATE_SECRET，两边一致）。后台 appGate 开关默认关；开启后解析必须带有效 appSig（卡号|设备号|链接|时间戳，10 分钟有效），扒走指令文件也调不通。App 上架、指令插入校验动作后再开启。
 // v4.10.9 改动（2026-12-11 真机视频保存失败「帧框加载已中断」）：①媒体链接 http→https 改写（转码视频流上游给 http，快捷指令下载 http 易中断，实测同地址 https 可用）；②短链解析时页面路线已拿到完整新鲜结果就不再回头吃缓存（旧缓存里的视频 CDN 地址会过期 404，新鲜页面结果被缓存挡掉是真机失败根源之一）；③缓存有效期 7 天→12 小时，视频/实况流地址过期快。
 // v4.10.8 改动：后台「今日热门帖子」加原帖链接（Jn 2026-12-11 要求后台可点开查看）——记账时存下提交的链接，仪表盘返回 url，后台标题可点 + 「查看原帖」列；旧记录无链接时按 noteId 拼 explore 链接兜底。失败记录同步带链接列。
 // v4.10.7 改动：TikHub share_text 优先传完整分享文本（含口令/标题）而非裸链接——实测刚复制的新 xhslink 短链裸链接传 TikHub 返回 HTTP 400、页面路线被跳回首页，两条路都解析不了新链；完整分享文本待部署后用新链实测。parse 接口 body.text/body.url 原文透传到 parseNote；诊断口支持 rawText 原文透传。
@@ -125,6 +126,7 @@ function normalizeData() {
   if (data.appConfig.paidBudgetRmb === undefined) data.appConfig.paidBudgetRmb = 1.5;
   if (data.appConfig.dailyCap === undefined) data.appConfig.dailyCap = 200;
   if (data.appConfig.shortcutUrl === undefined) data.appConfig.shortcutUrl = '';
+  if (data.appConfig.appGate === undefined) data.appConfig.appGate = false;
   if (!Array.isArray(data.claims)) data.claims = [];
   if (!Array.isArray(data.orders)) data.orders = [];
   if (!data.buyConfig || typeof data.buyConfig !== 'object') data.buyConfig = { wechatQr: '', alipayQr: '', paypalLink: '' };
@@ -1117,6 +1119,7 @@ details.card summary::-webkit-details-marker{display:none}
 <details class="card"><summary>⚠️ 今日失败记录</summary><div id="failBox" style="margin-top:10px">加载中…</div></details>
 <details class="card"><summary>⚙️ 版本 / 更新 / 定价</summary>
 <p style="margin-top:10px">latestVer <input id="cfgVer" type="number" step="0.1" style="width:80px"> 更新说明 <input id="cfgNote" style="width:240px"> 更新链接 <input id="cfgUrl" style="width:240px"> 年卡售价 ¥ <input id="cfgPrice" type="number" step="0.1" style="width:80px"> 每卡月付费预算 ¥ <input id="cfgBudget" type="number" step="0.1" style="width:80px"> 每卡日解析上限 <input id="cfgCap" type="number" step="1" style="width:80px"> <button onclick="saveCfg()">保存</button> <span id="cfgTip"></span></p>
+<p><label><input type="checkbox" id="cfgAppGate"> App 门禁（开启后解析必须经 LU Moment 校验，App 上架后再开）</label></p>
 <p>取卡页安装链接 <input id="cfgSCUrl" style="width:340px" placeholder="最终销售版快捷指令 iCloud 链接（填了买家取卡后能看到安装按钮）"> <span class="sub">改完点上面「保存」一起生效</span></p>
 </details>
 </div>
@@ -1156,8 +1159,8 @@ topCostBox.innerHTML=d.cards.topCost.length?('<table><tr><th>卡密</th><th>备�
 hotBox.innerHTML=d.hot.length?('<table><tr><th>帖子</th><th>链接</th><th>今日被存</th></tr>'+d.hot.map(function(h){var u=(h.url&&h.url.indexOf('https://')===0)?h.url:'';return '<tr><td>'+(u?'<a href="'+esc(u)+'" target="_blank" rel="noopener">'+esc(h.title||h.id)+'</a>':esc(h.title||h.id))+'</td><td>'+(u?'<a href="'+esc(u)+'" target="_blank" rel="noopener">查看原帖</a>':'—')+'</td><td>'+h.n+' 次</td></tr>'}).join('')+'</table>'):'今天还没有解析记录';
 failBox.innerHTML=t.failures.length?('<table><tr><th>时间</th><th>卡密</th><th>原因</th><th>链接</th></tr>'+t.failures.map(function(f){var u=(f.url&&f.url.indexOf('https://')===0)?f.url:'';return '<tr><td>'+esc(fmtT(f.t).slice(11))+'</td><td>'+esc(f.card||'')+'</td><td>'+esc(f.err||'')+'</td><td>'+(u?'<a href="'+esc(u)+'" target="_blank" rel="noopener">查看</a>':'—')+'</td></tr>'}).join('')+'</table>'):'今天没有失败记录 🎉';
 }
-async function loadCfg(){const d=await api('/api/admin/app-config');if(d.ok&&d.config){cfgVer.value=d.config.latestVer||0;cfgNote.value=d.config.updateNote||'';cfgUrl.value=d.config.updateUrl||'';cfgPrice.value=d.config.priceRmb||25.9;cfgBudget.value=(d.config.paidBudgetRmb!==undefined?d.config.paidBudgetRmb:1.5);cfgCap.value=(d.config.dailyCap!==undefined?d.config.dailyCap:200);cfgSCUrl.value=d.config.shortcutUrl||''}}
-async function saveCfg(){const d=await api('/api/admin/app-config',{method:'POST',body:JSON.stringify({latestVer:parseFloat(cfgVer.value)||0,updateNote:cfgNote.value,updateUrl:cfgUrl.value.trim(),priceRmb:parseFloat(cfgPrice.value)||25.9,paidBudgetRmb:parseFloat(cfgBudget.value)||0,dailyCap:parseInt(cfgCap.value)||0,shortcutUrl:cfgSCUrl.value.trim()})});cfgTip.textContent=d.ok?'已保存 ✅':'保存失败'}
+async function loadCfg(){const d=await api('/api/admin/app-config');if(d.ok&&d.config){cfgVer.value=d.config.latestVer||0;cfgNote.value=d.config.updateNote||'';cfgUrl.value=d.config.updateUrl||'';cfgPrice.value=d.config.priceRmb||25.9;cfgBudget.value=(d.config.paidBudgetRmb!==undefined?d.config.paidBudgetRmb:1.5);cfgCap.value=(d.config.dailyCap!==undefined?d.config.dailyCap:200);cfgSCUrl.value=d.config.shortcutUrl||'';cfgAppGate.checked=!!d.config.appGate}}
+async function saveCfg(){const d=await api('/api/admin/app-config',{method:'POST',body:JSON.stringify({latestVer:parseFloat(cfgVer.value)||0,updateNote:cfgNote.value,updateUrl:cfgUrl.value.trim(),priceRmb:parseFloat(cfgPrice.value)||25.9,paidBudgetRmb:parseFloat(cfgBudget.value)||0,dailyCap:parseInt(cfgCap.value)||0,shortcutUrl:cfgSCUrl.value.trim(),appGate:cfgAppGate.checked})});cfgTip.textContent=d.ok?'已保存 ✅':'保存失败'}
 async function gen(){const d=await api('/api/admin/generate',{method:'POST',body:JSON.stringify({count:+n.value,note:note.value})});if(d.ok){newKeys.textContent=d.keys.join('\\n');refresh();loadStats()}else alert(d.error||'生成失败')}
 async function refresh(){const d=await api('/api/admin/cards'+(q.value?'?q='+encodeURIComponent(q.value):''));if(!d.ok){list.innerHTML='未登录';return}
 list.innerHTML='<table><tr><th>卡密</th><th>备注</th><th>状态</th><th>激活</th><th>到期</th><th>剩余</th><th>次数</th><th>累计成本</th><th>操作</th></tr>'+d.cards.map(function(c){var st=c.status==='revoked'?'已作废':(!c.activatedAt?'未激活':(c.daysLeft===0?'已过期':'使用中'))+(c.shareSuspect?' ⚠️疑似分享':'');return '<tr><td>'+esc(c.key)+'</td><td>'+esc(c.note||'')+'</td><td>'+st+'</td><td>'+esc(fmtT(c.activatedAt))+'</td><td>'+esc(fmtT(c.expiresAt))+'</td><td>'+(c.daysLeft==null?'-':c.daysLeft+'天')+'</td><td>'+(c.useCount||0)+'</td><td>'+fy(c.costTotal||0)+'</td><td><button class="ghost" onclick="rev(\\''+c.key+'\\')">'+(c.status==='revoked'?'恢复':'作废')+'</button> '+(c.activatedAt&&c.deviceId?'<button class="ghost" onclick="unb(\\''+c.key+'\\')">解绑</button> ':'')+'<button class="ghost" onclick="del(\\''+c.key+'\\')">删除</button></td></tr>'}).join('')+'</table>'}
@@ -1437,6 +1440,19 @@ const server = http.createServer(async (req, res) => {
           return json(res, 426, { ok: 'false', error: '版本过旧，请更新后使用', latestVer: latestVer42, updateNote: (data.appConfig && data.appConfig.updateNote) || '', updateUrl: (data.appConfig && data.appConfig.updateUrl) || '', updateCode: await currentUpdateCode() });
         }
       }
+      // v4.10.10 App 门禁验签（后台开启 + 环境变量有密钥时强制）
+      if (!FREE_TEST && data.appConfig && data.appConfig.appGate && process.env.APP_GATE_SECRET) {
+        const gateUrl = extractLink(body.url || body.text || '');
+        const parts = String(body.appSig || '').split('.');
+        const ts = parseInt(parts[0], 10);
+        let gateOk = false;
+        if (gateUrl && ts && Math.abs(Date.now() / 1000 - ts) < 600 && parts[1]) {
+          const expect = crypto.createHmac('sha256', process.env.APP_GATE_SECRET)
+            .update(`${body.card}|${body.deviceId}|${gateUrl}|${ts}`).digest('hex');
+          gateOk = expect.length === parts[1].length && crypto.timingSafeEqual(Buffer.from(expect), Buffer.from(parts[1]));
+        }
+        if (!gateOk) return json(res, 403, { ok: 'false', error: '请先安装 LU Moment 后再使用' });
+      }
       // v4.6 每卡每日总解析上限（免费+付费都算，防搬运与服务器 IP 被封；后台 dailyCap 可改）
       if (body.__card) {
         rollCardDay(body.__card);
@@ -1510,7 +1526,7 @@ const server = http.createServer(async (req, res) => {
         if (req.method === 'GET') return json(res, 200, { ok: true, config: data.appConfig });
         if (req.method === 'POST') {
           const b = JSON.parse(await readBody(req) || '{}');
-          data.appConfig = { latestVer: Math.max(0, parseFloat(b.latestVer) || 0), updateNote: String(b.updateNote || '').slice(0, 1000), updateUrl: String(b.updateUrl || '').slice(0, 500), priceRmb: Math.max(0, parseFloat(b.priceRmb !== undefined ? b.priceRmb : data.appConfig.priceRmb) || 25.9), paidBudgetRmb: Math.max(0, parseFloat(b.paidBudgetRmb !== undefined ? b.paidBudgetRmb : data.appConfig.paidBudgetRmb) || 0), dailyCap: Math.max(0, parseInt(b.dailyCap !== undefined ? b.dailyCap : data.appConfig.dailyCap) || 0), shortcutUrl: String(b.shortcutUrl !== undefined ? b.shortcutUrl : (data.appConfig.shortcutUrl || '')).slice(0, 500) };
+          data.appConfig = { latestVer: Math.max(0, parseFloat(b.latestVer) || 0), updateNote: String(b.updateNote || '').slice(0, 1000), updateUrl: String(b.updateUrl || '').slice(0, 500), priceRmb: Math.max(0, parseFloat(b.priceRmb !== undefined ? b.priceRmb : data.appConfig.priceRmb) || 25.9), paidBudgetRmb: Math.max(0, parseFloat(b.paidBudgetRmb !== undefined ? b.paidBudgetRmb : data.appConfig.paidBudgetRmb) || 0), dailyCap: Math.max(0, parseInt(b.dailyCap !== undefined ? b.dailyCap : data.appConfig.dailyCap) || 0), shortcutUrl: String(b.shortcutUrl !== undefined ? b.shortcutUrl : (data.appConfig.shortcutUrl || '')).slice(0, 500), appGate: b.appGate !== undefined ? !!b.appGate : !!data.appConfig.appGate };
           saveData(data);
           return json(res, 200, { ok: true, config: data.appConfig });
         }
