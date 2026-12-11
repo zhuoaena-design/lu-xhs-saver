@@ -1,4 +1,5 @@
 // LU小红书保存助手 · 服务器 v4（零依赖 Node.js）
+// v4.10.12 改动：取卡页/隐私页/后台页眉对齐统一展示风格（眉题+大标题+瓷砖步骤），逻辑不变。
 // v4.10.11 改动：购买页对齐全产品统一展示风格（眉题+大标题+功能瓷砖墙+4K 金徽章），订单逻辑不变。
 // v4.10.10 改动：App 门禁验签（LU Moment「LU 校验」动作 HMAC 签名，密钥在 App 二进制 + 服务器环境变量 APP_GATE_SECRET，两边一致）。后台 appGate 开关默认关；开启后解析必须带有效 appSig（卡号|设备号|链接|时间戳，10 分钟有效），扒走指令文件也调不通。App 上架、指令插入校验动作后再开启。
 // v4.10.9 改动（2026-12-11 真机视频保存失败「帧框加载已中断」）：①媒体链接 http→https 改写（转码视频流上游给 http，快捷指令下载 http 易中断，实测同地址 https 可用）；②短链解析时页面路线已拿到完整新鲜结果就不再回头吃缓存（旧缓存里的视频 CDN 地址会过期 404，新鲜页面结果被缓存挡掉是真机失败根源之一）；③缓存有效期 7 天→12 小时，视频/实况流地址过期快。
@@ -874,10 +875,15 @@ button.ghost{background:#fff;color:#20222a;border:1px solid #e5ddd2}
 .key{font-size:22px;font-weight:700;letter-spacing:1px;text-align:center;padding:14px;background:#FFF6EC;border-radius:12px;margin:10px 0;word-break:break-all}
 .ok{color:#0A6635}.warn{color:#E53917}
 .small{font-size:12px;color:#8a8f98;line-height:1.7}
+.eyebrow{font-size:12px;letter-spacing:3px;color:#E53917;font-weight:700}
+.hero h1{font-size:28px;margin:6px 0 8px}
+.step{display:flex;gap:10px;margin:8px 0;font-size:14px;line-height:1.6}
+.step b{background:#FFD3E6;border-radius:50%;width:22px;height:22px;text-align:center;line-height:22px;flex:none;font-size:13px}
 </style></head>
 <body><div class="wrap">
-<div class="card">
-<h1>📕 LU小红书保存助手 · 领取卡密</h1>
+<div class="card hero">
+<div class="eyebrow">LU MOMENT · XIAOHONGSHU</div>
+<h1>领取年卡卡密</h1>
 <p class="sub">付款完成后，在这里输入你的<b>小红书订单号</b>和下单时留的<b>联系方式</b>（手机号或微信号），系统核对订单后自动发卡，一般 5 分钟内完成。</p>
 <label>小红书订单号</label>
 <input id="ord" placeholder="在小红书订单详情里复制订单号" autocomplete="off">
@@ -886,11 +892,11 @@ button.ghost{background:#fff;color:#20222a;border:1px solid #e5ddd2}
 <button onclick="go()">查看卡密</button>
 <div id="out" style="margin-top:14px"></div>
 </div>
-<div class="card small">
-<b>使用方法</b><br>
-1. 拿到卡密后点「复制卡密」<br>
-2. 打开快捷指令「LU小红书保存助手」运行一次，按提示粘贴卡密即可激活（年卡自激活日起 365 天有效）<br>
-3. 如遇系统繁忙、高峰期处理较慢，请稍后再回到本页查看；长时间未完成可联系卖家核实，请勿重复提交。
+<div class="card">
+<h2 style="font-size:16px;margin:0 0 10px">使用方法</h2>
+<div class="step"><b>1</b><span>拿到卡密后点「复制卡密」</span></div>
+<div class="step"><b>2</b><span>打开快捷指令「LU小红书保存助手」运行一次，按提示粘贴卡密即可激活（年卡自激活日起 365 天有效）</span></div>
+<div class="step"><b>3</b><span>如遇系统繁忙、高峰期处理较慢，请稍后再回到本页查看；长时间未完成可联系卖家核实，请勿重复提交</span></div>
 </div>
 </div>
 <script>
@@ -1101,7 +1107,8 @@ details.card summary::-webkit-details-marker{display:none}
 .small{font-size:12px;color:#8a8f98}
 </style></head>
 <body>
-<h1>📕 LU小红书保存助手 · 经营看板</h1>
+<div style="font-size:12px;letter-spacing:3px;color:#E53917;font-weight:700">LU MOMENT · XIAOHONGSHU</div>
+<h1 style="font-size:26px">LU小红书保存助手 · 经营看板</h1>
 <div class="sub">数据每 30 秒自动刷新 · <span id="updAt">未加载</span> <button class="ghost" onclick="loadStats()">立即刷新</button></div>
 <div class="card" id="loginBox"><p>管理员口令（ADMIN_KEY）：</p><input id="pw" type="password" style="width:260px"> <button onclick="login()">登录</button> <span id="loginTip"></span></div>
 <div id="main" style="display:none">
@@ -1192,9 +1199,10 @@ async function del(k){if(!confirm('永久删除这张卡？删了不能恢复。
 const PRIVACY_HTML = `<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>LU Moment 隐私政策</title>
-<style>body{font-family:-apple-system,'PingFang SC','Microsoft YaHei',sans-serif;max-width:720px;margin:0 auto;padding:28px 20px 60px;color:#26221f;background:#fffaf4;line-height:1.75}h1{font-size:24px}h2{font-size:17px;margin-top:28px}p,li{font-size:15px;color:#4a423b}small{color:#8a7f74}</style></head>
-<body>
-<h1>LU Moment 隐私政策</h1>
+<style>body{font-family:-apple-system,'PingFang SC','Microsoft YaHei',sans-serif;margin:0;padding:22px;color:#20222a;background:linear-gradient(135deg,#FFF6EC,#FDEFF6,#EEF6FF);min-height:100vh;line-height:1.75}.wrap{max-width:720px;margin:0 auto}.card{background:rgba(255,255,255,.9);border:1px solid #f3e4d3;border-radius:20px;padding:26px;margin:14px 0;box-shadow:0 8px 24px rgba(255,153,201,.14)}.eyebrow{font-size:12px;letter-spacing:3px;color:#E53917;font-weight:700}h1{font-size:28px;margin:6px 0 8px}h2{font-size:17px;margin-top:28px}p,li{font-size:15px;color:#4a423b}small{color:#8a8f98}</style></head>
+<body><div class="wrap"><div class="card">
+<div class="eyebrow">LU MOMENT · PRIVACY</div>
+<h1>隐私政策</h1>
 <p><small>最后更新：2026 年 12 月 10 日</small></p>
 <p>LU Moment 是一款实况照片制作工具：把照片和视频配对，生成 iOS 认可的实况照片并存入你的相册；同时提供 Instagram 高清内容保存功能。本政策说明我们在提供这些功能时如何处理你的数据。</p>
 <h2>一、数据说明</h2>
@@ -1220,7 +1228,7 @@ const PRIVACY_HTML = `<!DOCTYPE html>
 <p>邮箱：Yelanxxoo@gmail.com<br>客服微信：Yelan516_</p>
 <h2>八、变更</h2>
 <p>本政策如有变更，会在本页更新并注明日期。</p>
-</body></html>`;
+</div></div></body></html>`;
 
 const server = http.createServer(async (req, res) => {
   try {
