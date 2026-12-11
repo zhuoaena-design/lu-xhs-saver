@@ -1,4 +1,5 @@
 // LU小红书保存助手 · 服务器 v4（零依赖 Node.js）
+// v4.10.11 改动：购买页对齐全产品统一展示风格（眉题+大标题+功能瓷砖墙+4K 金徽章），订单逻辑不变。
 // v4.10.10 改动：App 门禁验签（LU Moment「LU 校验」动作 HMAC 签名，密钥在 App 二进制 + 服务器环境变量 APP_GATE_SECRET，两边一致）。后台 appGate 开关默认关；开启后解析必须带有效 appSig（卡号|设备号|链接|时间戳，10 分钟有效），扒走指令文件也调不通。App 上架、指令插入校验动作后再开启。
 // v4.10.9 改动（2026-12-11 真机视频保存失败「帧框加载已中断」）：①媒体链接 http→https 改写（转码视频流上游给 http，快捷指令下载 http 易中断，实测同地址 https 可用）；②短链解析时页面路线已拿到完整新鲜结果就不再回头吃缓存（旧缓存里的视频 CDN 地址会过期 404，新鲜页面结果被缓存挡掉是真机失败根源之一）；③缓存有效期 7 天→12 小时，视频/实况流地址过期快。
 // v4.10.8 改动：后台「今日热门帖子」加原帖链接（Jn 2026-12-11 要求后台可点开查看）——记账时存下提交的链接，仪表盘返回 url，后台标题可点 + 「查看原帖」列；旧记录无链接时按 noteId 拼 explore 链接兜底。失败记录同步带链接列。
@@ -952,19 +953,36 @@ button.ghost{background:#fff;color:#20222a;border:1px solid #e5ddd2}
 .qr img{width:210px;height:210px;object-fit:contain;border:1px solid #f3e4d3;border-radius:12px;background:#fff}
 .step{display:flex;gap:10px;margin:8px 0;font-size:14px;line-height:1.6}
 .step b{background:#FFD3E6;border-radius:50%;width:22px;height:22px;text-align:center;line-height:22px;flex:none;font-size:13px}
+.eyebrow{font-size:12px;letter-spacing:3px;color:#E53917;font-weight:700}
+.hero h1{font-size:30px;margin:6px 0 8px}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(104px,1fr));gap:10px;margin:14px 0}
+.tile{border-radius:16px;padding:14px 10px;text-align:center;font-size:13px;font-weight:600;line-height:1.5}
+.tile .ic{font-size:22px;display:block;margin-bottom:4px}
+.t1{background:#FDEFF6}.t2{background:#FFF7E0}.t3{background:#EEF6FF}.t4{background:#F1EFFF}.t5{background:#FFF1E6}.t6{background:#EAFBF2}
+.badge4k{display:inline-block;background:linear-gradient(135deg,#F6C453,#E8A020);color:#fff;font-weight:800;border-radius:999px;padding:3px 12px;font-size:13px}
+.pill{display:inline-block;background:#20222a;color:#fff;border-radius:999px;padding:4px 12px;font-size:12px;margin:2px}
 </style></head>
 <body><div class="wrap">
-<div class="card">
-<h1>📕 LU小红书保存助手</h1>
-<p class="sub">小红书笔记保存快捷指令：图片、视频、实况、文案，一键存到手机。</p>
-<p class="price">¥<span id="price">25.9</span> <small>/ 年卡 · 激活起 365 天</small></p>
-<ul class="feat">
-<li>📸 图片保存作者原图（上传 PNG 就是 PNG 原文件）</li>
-<li>🎬 视频可存原画（作者原始文件），也有高清版可选</li>
-<li>◎ 实况照片动态效果（配合免费的 LU Moment App）</li>
-<li>🌸 一键全存 · 💾 存到文件 · 💬 热门评论</li>
-<li>📥 备份到备忘录 · 🎧 提取音频 · 📋 复制文案</li>
-</ul>
+<div class="card hero">
+<div class="eyebrow">LU MOMENT · XIAOHONGSHU</div>
+<h1>LU小红书保存助手</h1>
+<p class="sub">复制链接，点一下指令，图片、视频、实况、文案全部存好。</p>
+<p><span class="badge4k">最高支持 4K 原画</span> <span class="pill">作者原图</span> <span class="pill">实况带原声</span></p>
+<div class="tiles">
+<div class="tile t1"><span class="ic">🌸</span>一键全存</div>
+<div class="tile t2"><span class="ic">📸</span>保存图片<br>作者原图</div>
+<div class="tile t3"><span class="ic">🎬</span>保存视频<br>原画 / 高清</div>
+<div class="tile t4"><span class="ic">◎</span>实况照片<br>动态效果</div>
+<div class="tile t5"><span class="ic">💾</span>存到文件</div>
+<div class="tile t6"><span class="ic">🖼</span>保存封面</div>
+<div class="tile t2"><span class="ic">🎧</span>提取音频</div>
+<div class="tile t3"><span class="ic">📋</span>复制文案</div>
+<div class="tile t1"><span class="ic">📥</span>备份到备忘录</div>
+<div class="tile t4"><span class="ic">💬</span>热门评论</div>
+<div class="tile t6"><span class="ic">💌</span>反馈给卖家</div>
+</div>
+<p class="small">视频原画为作者原始文件，作者上传 4K 即可保存 4K；图片为作者原文件，上传 PNG 就是 PNG。实况照片配合免费的 LU Moment App 生成。</p>
+<p class="price">¥<span id="price">25.9</span> <small>/ 年卡 · 激活起 365 天 · 一人一卡</small></p>
 </div>
 <div class="card">
 <h2>🛒 购买年卡</h2>
