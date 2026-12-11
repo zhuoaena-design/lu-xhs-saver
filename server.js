@@ -1,4 +1,5 @@
 // LU小红书保存助手 · 服务器 v4（零依赖 Node.js）
+// v4.10.9 改动（2026-12-11 真机视频保存失败「帧框加载已中断」）：①媒体链接 http→https 改写（转码视频流上游给 http，快捷指令下载 http 易中断，实测同地址 https 可用）；②短链解析时页面路线已拿到完整新鲜结果就不再回头吃缓存（旧缓存里的视频 CDN 地址会过期 404，新鲜页面结果被缓存挡掉是真机失败根源之一）；③缓存有效期 7 天→12 小时，视频/实况流地址过期快。
 // v4.10.8 改动：后台「今日热门帖子」加原帖链接（Jn 2026-12-11 要求后台可点开查看）——记账时存下提交的链接，仪表盘返回 url，后台标题可点 + 「查看原帖」列；旧记录无链接时按 noteId 拼 explore 链接兜底。失败记录同步带链接列。
 // v4.10.7 改动：TikHub share_text 优先传完整分享文本（含口令/标题）而非裸链接——实测刚复制的新 xhslink 短链裸链接传 TikHub 返回 HTTP 400、页面路线被跳回首页，两条路都解析不了新链；完整分享文本待部署后用新链实测。parse 接口 body.text/body.url 原文透传到 parseNote；诊断口支持 rawText 原文透传。
 // v4.10.6 改动：①activate/check/parse 三个指令消费的接口 ok 改为字符串 'true'/'false'——快捷指令把布尔 false 转文字不是 'false'（中文系统），失败闸门永远不触发、静默进空菜单（2026-12-11 真机实证）；改字符串后现有指令闸门直接生效、无需重签。②备注含 TEST 的测试卡免付费预算拦截（仍记账），避免测试烧完额度后兜底被关。③诊断口返回卡预算状态与 budgetBlocked，区分预算拦截与 TikHub 本身失败。背景：刚复制的新 xhslink 短链网页解析被跳回首页（新链为 App 深链、网页端暂不解析），免费页面路线对新链必失败，TikHub 兜底是实际主路径，成本模型待 Jn 定。
@@ -494,7 +495,7 @@ function extractComments(state) {
   return out.slice(0, 20);
 }
 // 解析缓存：永久存 + 7 天刷新。存的是合并后的完整结果（media/text/stats/meta/comments）。
-const CACHE_TTL_MS = 7 * 24 * 3600 * 1000;
+const CACHE_TTL_MS = 12 * 3600 * 1000; // v4.10.9：视频/实况 CDN 地址过期快，7 天缓存会交付死链
 const CACHE_OFF = process.env.XHS_CACHE_OFF === '1';
 const memCache = new Map();
 async function cacheGet(id) {
@@ -799,7 +800,8 @@ async function parseNote(url, ctx, rawText) {
   let page = null, tik = null, lastErr = null;
   try { page = await parseViaPage(url); } catch (e) { lastErr = e; console.log('[xhs] route=page failed: ' + (e && e.message)); }
   if (page && page.noteId) noteId = page.noteId;
-  if (noteId) {
+  // v4.10.9：页面路线完整时用新鲜结果，不吃缓存（缓存视频地址可能已过期）
+  if (noteId && !pageComplete(page)) {
     const c = await cacheGet(noteId);
     if (c) { console.log('[xhs] cache hit ' + noteId); return Object.assign({}, c, { cached: true }); }
   }
@@ -1451,6 +1453,7 @@ const server = http.createServer(async (req, res) => {
         const result = await parseNote(url, ctx, String(body.text || body.url || ''));
         // v4.8：空结果断言——任何路径漏出空结果都在这里落成失败（净化文案 + 后台失败记录），不再静默空成功
         if (!result || !Array.isArray(result.media) || !result.media.length) throw new Error('没有解析到任何媒体');
+        for (const m of result.media) if (m && typeof m.url === 'string' && m.url.startsWith('http://')) m.url = 'https://' + m.url.slice(7); // v4.10.9 http→https
         // v4.2 分组返回：指令销售版可直接取 groups，省掉本地分类循环（逻辑藏服务器）
         const groups42 = { images: [], video: null, videoOrigin: null, cover: null, live: [] };
         const imgByIdx42 = [];
