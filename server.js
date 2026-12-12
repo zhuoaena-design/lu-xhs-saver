@@ -1,4 +1,18 @@
 // LU小红书保存助手 · 服务器 v4（零依赖 Node.js）
+// v4.10.16 改动（2026-12-12 Jn 决定：取消更新口令，改服务器签发更新链接）：/api/check 与解析 426 的
+//    updateUrl 改为本站签名链接 /update?t=<token>（HMAC-SHA256，绑定卡号+设备+latestVer，30 分钟有效），
+//    不再下发 updateCode、不再读更新中心 Redis 口令；后台填的 iCloud 更新链接只在验签通过的 /update 页
+//    以安装按钮出现，链接过期/无效只显示过期提示。旧版指令弹窗与打开 updateUrl 的行为不变，直接受益。
+// v4.10.15 改动（2026-12-12 Jn 决定：更新弹窗只告知版本几→版本几+更新教程，updateNote 转内部备注不下发买家）
+// v4.10.14 改动（Jn 2026-12-12 定：实况原声按需付费）：解析不再预买实况有声升级——页面完整但实况无声时
+//    直接交付无声版并回 liveSoundPending:true，零付费调用；买家选实况照片/一键全存时指令才调
+//    POST /api/live-sound 拿有声配对（缓存有声版免费、预算封顶 ¥1.5/月不变、预算拦住照常交付无声版 ok:'true'）。
+//    media/groups 的 live_video/live 配对新增 audio 标记；升级成功回写缓存，后续买家免费。
+// v4.10.13 改动（Jn 2026-12-12 定：一卡一台设备）：卡密与设备绑定以服务器为准，卡密存 LU Moment App 钥匙串，
+//    退役 iCloud 云盘许可文件（LU-XHS-license.txt）；activate 绑定客户端上报的稳定 deviceId，check/parse 必须
+//    带同一 deviceId（缺失或不一致一律拒绝，文案统一「这张卡已绑定其他设备，换设备请联系客服」）；
+//    取消 24 小时设备码轮换与旧码宽限（App 内 deviceId 稳定，不再需要回写许可文件）；换设备由客服后台解绑后
+//    在新设备重新激活，到期日不变。后台卡列表新增绑定设备列（脱敏显示）。
 // v4.10.12 改动：取卡页/隐私页/后台页眉对齐统一展示风格（眉题+大标题+瓷砖步骤），逻辑不变。
 // v4.10.11 改动：购买页对齐全产品统一展示风格（眉题+大标题+功能瓷砖墙+4K 金徽章），订单逻辑不变。
 // v4.10.10 改动：App 门禁验签（LU Moment「LU 校验」动作 HMAC 签名，密钥在 App 二进制 + 服务器环境变量 APP_GATE_SECRET，两边一致）。后台 appGate 开关默认关；开启后解析必须带有效 appSig（卡号|设备号|链接|时间戳，10 分钟有效），扒走指令文件也调不通。App 上架、指令插入校验动作后再开启。
@@ -87,6 +101,7 @@ const ADMIN_KEY = process.env.ADMIN_KEY || '';
 const FREE_TEST = process.env.XHS_FREE_TEST === '1';
 let redisReady = false;
 let data = { cards: [] };
+let updateSecretDirty = false; // normalizeData 新生成/迁移了更新签名密钥时置位，initData 落盘一次保证重启后 token 仍可验
 
 async function redisCmd(cmd) {
   const r = await fetch(REDIS_URL, { method: 'POST', headers: { 'Authorization': 'Bearer ' + REDIS_TOKEN, 'Content-Type': 'application/json' }, body: JSON.stringify(cmd) });
@@ -105,12 +120,14 @@ async function initData() {
       if (raw) { const p = JSON.parse(raw); if (p && Array.isArray(p.cards)) data = p; }
       normalizeData();
       redisReady = true;
+      if (updateSecretDirty) saveData(data);
       console.log('[data] redis loaded, cards=' + data.cards.length);
       return;
     } catch (e) { console.log('[data] redis load FAIL, fallback to file:', e.message); }
   }
   data = loadDataFile();
   normalizeData();
+  if (updateSecretDirty) saveData(data);
   console.log('[data] file loaded, cards=' + (data.cards || []).length);
 }
 function saveData(d) {
@@ -134,8 +151,13 @@ function normalizeData() {
   if (!data.buyConfig || typeof data.buyConfig !== 'object') data.buyConfig = { wechatQr: '', alipayQr: '', paypalLink: '' };
   if (!data.usage || typeof data.usage !== 'object') data.usage = {};
   if (!data.totals || typeof data.totals !== 'object') data.totals = { parses: 0, success: 0, fail: 0, cost: 0, cacheHits: 0, cacheSaved: 0, activations: 0, revenue: 0, generated: 0, cacheEntries: 0, msTotal: 0 };
-  // 更新口令的本地轮换密钥（LU 的口令由更新中心发布；本产品更新中心条目未建，先用同一 30 分钟轮换规则本地生成）
-  if (typeof data.updateCodeSecret !== 'string' || !data.updateCodeSecret) data.updateCodeSecret = crypto.randomBytes(32).toString('hex');
+  // 更新链接签名密钥：优先环境变量 UPDATE_TOKEN_SECRET，否则用持久化的 data.updateTokenSecret；
+  // 首次升级时从旧更新口令密钥 updateCodeSecret 迁移（值不变，旧字段保留作回滚兼容，不再使用）。
+  if (typeof data.updateTokenSecret !== 'string' || !data.updateTokenSecret) {
+    data.updateTokenSecret = (typeof data.updateCodeSecret === 'string' && data.updateCodeSecret)
+      ? data.updateCodeSecret : crypto.randomBytes(32).toString('hex');
+    updateSecretDirty = true;
+  }
   for (const c of data.cards) {
     if (c.prevDeviceId === undefined) c.prevDeviceId = null;
     if (typeof c.deviceRotatedAt !== 'number' || !Number.isFinite(c.deviceRotatedAt)) c.deviceRotatedAt = c.activatedAt ? (Date.parse(c.activatedAt) || 0) : 0;
@@ -153,7 +175,7 @@ const genKey = () => {
   const seg = () => crypto.randomBytes(2).toString('hex').toUpperCase();
   return `XHS-${seg()}-${seg()}-${seg()}`;
 };
-// 设备码由服务器生成（激活时下发，指令存进本地许可文件 LU-XHS-license.txt）；轮换时也用同一个生成器
+// 设备码由 App 生成并存钥匙串（稳定不变），激活时上报绑定；客户端未上报时服务器生成并回传，App 存下后每次带回
 const genDeviceId = () => 'dev-' + crypto.randomUUID();
 const daysLeftOf = c => c.expiresAt ? Math.max(0, Math.ceil((new Date(c.expiresAt) - Date.now()) / 86400000)) : null;
 function findCard(key) { return data.cards.find(c => c.key === String(key || '').trim().toUpperCase()); }
@@ -173,49 +195,80 @@ function touchCardMeta(card, meta) {
     if (meta.os) card.lastOs = String(meta.os).slice(0, 40);
   } catch {}
 }
-// 设备码校验（与 LU validateCard 同语义）：当前码通过；上一代码宽限通过（同 IP 回 healDeviceId 自愈，
-// 异 IP 判疑似分享并作废旧码）；其他码拒绝。不带设备码时不查绑定（到期/作废照常查）。
+const DEVICE_ERR = '这张卡已绑定其他设备，换设备请联系客服';
+// 一卡一台设备（v4.10.13）：卡已绑定时，请求必须带同一 deviceId，缺失/不一致一律拒绝。
+// 未激活或已解绑（deviceId 为空）的卡不在这里拦，由 activate 绑定、check/parse 拦未激活。
 function validateCard(body, ip) {
   const card = findCard(body && body.card);
   if (!card) return { error: '卡密不存在，请检查后重试', code: 404 };
   if (card.status === 'revoked') return { error: '该卡密已被作废，请联系卖家', code: 403 };
   const out = { card };
-  if (card.activatedAt && card.deviceId && body.deviceId) {
-    if (body.deviceId === card.deviceId) {
-      out.devMatch = 'current';
-      if (ip) card.lastCurrentIp = ip;
-    } else if (card.prevDeviceId && body.deviceId === card.prevDeviceId) {
-      out.devMatch = 'prev';
-      if (ip && card.lastCurrentIp && ip !== card.lastCurrentIp) {
-        card.prevDeviceId = null;
-        card.shareSuspect = true;
-        out.devPrevRetired = true;
-      } else {
-        out.healDeviceId = card.deviceId;
-      }
-    } else {
-      return { error: '该卡密已绑定其他设备，一人一卡', code: 403 };
+  if (card.activatedAt && card.deviceId) {
+    if (!body.deviceId || body.deviceId !== card.deviceId) {
+      return { error: DEVICE_ERR, code: 403 };
     }
+    out.devMatch = 'current';
+    if (ip) card.lastCurrentIp = ip;
   }
   if (card.expiresAt && Date.now() > new Date(card.expiresAt).getTime())
     return { error: '年卡已到期，请联系卖家续费', code: 403, expiresAt: card.expiresAt, daysLeft: 0 };
   return out;
 }
-// 更新口令（30 分钟轮换）：优先读更新中心发布在 Redis 的 uc:update-code:lu-xhs-saver（与 LU 的 lu-saver 同机制），
-// 读不到就用本地密钥按同一窗口规则生成，保证字段恒在。
-function localUpdateCode() {
-  const win = Math.floor(Date.now() / (30 * 60 * 1000));
-  const h = crypto.createHmac('sha256', String(data.updateCodeSecret || '')).update('lu-xhs-saver:' + win).digest();
-  return String(h.readUInt32BE(0) % 1000000).padStart(6, '0');
+// ---------- v4.10.16 签名更新链接（取代更新口令） ----------
+// check/parse-426 下发的 updateUrl 是本站 /update?t=<token>，token = base64url(JSON) + '.' + base64url(HMAC)。
+// payload {c:卡号, d:设备号, v:latestVer, exp:秒级过期时间(签发+1800s)}，签名串为 'update:' + payload。
+// 后台填的 iCloud 更新链接（appConfig.updateUrl）只在 /update 验签通过后以安装按钮出现，不直接下发指令。
+function updateTokenSecret() {
+  return String(process.env.UPDATE_TOKEN_SECRET || data.updateTokenSecret || '');
 }
-async function currentUpdateCode() {
-  if (USE_REDIS && redisReady) {
-    try {
-      const raw = await redisCmd(['GET', 'uc:update-code:lu-xhs-saver']);
-      if (raw) { const p = JSON.parse(raw); if (p && p.code) return String(p.code); }
-    } catch (e) { /* 口令只是附加信息，读失败就本地生成 */ }
-  }
-  return localUpdateCode();
+function signUpdateToken(card) {
+  const payload = Buffer.from(JSON.stringify({
+    c: card.key,
+    d: card.deviceId || '',
+    v: (data.appConfig && data.appConfig.latestVer) || 0,
+    exp: Math.floor(Date.now() / 1000) + 1800,
+  }), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', updateTokenSecret()).update('update:' + payload).digest('base64url');
+  return payload + '.' + sig;
+}
+function requestOrigin(req) {
+  const h = (req && req.headers) || {};
+  let proto = String(h['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  if (proto !== 'http' && proto !== 'https') proto = (req && req.socket && req.socket.encrypted) ? 'https' : 'http';
+  const host = String(h['x-forwarded-host'] || h.host || '').split(',')[0].trim().replace(/[\s/\\]/g, '');
+  return host ? proto + '://' + host : '';
+}
+function signedUpdateUrl(req, card) {
+  return requestOrigin(req) + '/update?t=' + signUpdateToken(card);
+}
+// 验签 + 卡状态：签名恒定时间比对、未过期、卡已激活/未作废/未到期、设备与签发时一致，任一不满足都按过期处理。
+function verifyUpdateToken(token) {
+  try {
+    const parts = String(token || '').split('.');
+    if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+    const expect = crypto.createHmac('sha256', updateTokenSecret()).update('update:' + parts[0]).digest('base64url');
+    const a = Buffer.from(expect), b = Buffer.from(parts[1]);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+    const p = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8'));
+    if (!p || typeof p.exp !== 'number' || p.exp <= Math.floor(Date.now() / 1000)) return null;
+    const card = findCard(p.c);
+    if (!card || !card.activatedAt || card.status === 'revoked') return null;
+    if (card.expiresAt && Date.now() > new Date(card.expiresAt).getTime()) return null;
+    if (!p.d || !card.deviceId || p.d !== card.deviceId) return null;
+    return { card, payload: p };
+  } catch { return null; }
+}
+function escHtml(s) {
+  return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+function updatePageHtml(inner) {
+  return '<!DOCTYPE html>\n<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+    + '<title>LU小红书保存助手 · 更新</title>'
+    + '<style>body{font-family:-apple-system,\'PingFang SC\',\'Microsoft YaHei\',sans-serif;margin:0;padding:22px;color:#20222a;background:linear-gradient(135deg,#FFF6EC,#FDEFF6,#EEF6FF);min-height:100vh;line-height:1.75;box-sizing:border-box}'
+    + '.wrap{max-width:560px;margin:0 auto}.card{background:rgba(255,255,255,.85);border:1px solid #f3e4d3;border-radius:20px;padding:26px;margin:14px 0;box-shadow:0 8px 24px rgba(255,153,201,.14)}'
+    + 'h1{font-size:24px;margin:0 0 10px}p{font-size:15px;color:#4a423b;margin:8px 0}'
+    + '.btn{display:inline-block;background:#20222a;color:#fff;text-decoration:none;font-size:16px;font-weight:700;padding:13px 30px;border-radius:999px;margin-top:14px}</style></head>'
+    + '<body><div class="wrap"><div class="card">' + inner + '</div></div></body></html>';
 }
 
 
@@ -754,7 +807,7 @@ function mergeResults(page, tik, url) {
     if (img.live) item.live = true;
     media.push(item);
     if (img.liveStream) {
-      const v = { url: img.liveStream.url, type: 'video', role: 'live_video', livePair: idx };
+      const v = { url: img.liveStream.url, type: 'video', role: 'live_video', livePair: idx, audio: !!img.liveStream.audio };
       if (img.liveStream.w) v.w = img.liveStream.w;
       if (img.liveStream.h) v.h = img.liveStream.h;
       media.push(v);
@@ -781,6 +834,25 @@ function mergeResults(page, tik, url) {
   };
 }
 
+// v4.10.14：实况原声待升级判定——有实况动态流但任一无音频轨即 pending（旧缓存无 audio 字段同样判 pending，可升级）
+function liveSoundPendingOf(result) {
+  const live = ((result && result.media) || []).filter((m) => m && m.role === 'live_video');
+  return live.length > 0 && live.some((m) => !m.audio);
+}
+function buildGroups(media) {
+  const groups = { images: [], video: null, videoOrigin: null, cover: null, live: [] };
+  const imgByIdx = [];
+  for (const m of media || []) {
+    if (m.type === 'image') {
+      imgByIdx.push(m.url);
+      if (m.role === 'cover') { if (!groups.cover) groups.cover = m.url; }
+      else groups.images.push(m.url);
+    } else if (m.role === 'video') groups.video = m.url;
+    else if (m.role === 'video_origin') groups.videoOrigin = m.url;
+    else if (m.role === 'live_video') groups.live.push({ image: imgByIdx[m.livePair] || null, video: m.url, audio: !!m.audio });
+  }
+  return groups;
+}
 function pageComplete(pg) {
   if (!pg) return false;
   const imgs = Array.isArray(pg.images) ? pg.images : [];
@@ -799,7 +871,7 @@ async function parseNote(url, ctx, rawText) {
   let noteId = noteIdFromUrl(url);
   if (noteId) {
     const c = await cacheGet(noteId);
-    if (c) { console.log('[xhs] cache hit ' + noteId); return Object.assign({}, c, { cached: true }); }
+    if (c) { console.log('[xhs] cache hit ' + noteId); const hit = Object.assign({}, c, { cached: true }); hit.liveSoundPending = liveSoundPendingOf(hit); return hit; }
   }
   let page = null, tik = null, lastErr = null;
   try { page = await parseViaPage(url); } catch (e) { lastErr = e; console.log('[xhs] route=page failed: ' + (e && e.message)); }
@@ -807,24 +879,16 @@ async function parseNote(url, ctx, rawText) {
   // v4.10.9：页面路线完整时用新鲜结果，不吃缓存（缓存视频地址可能已过期）
   if (noteId && !pageComplete(page)) {
     const c = await cacheGet(noteId);
-    if (c) { console.log('[xhs] cache hit ' + noteId); return Object.assign({}, c, { cached: true }); }
+    if (c) { console.log('[xhs] cache hit ' + noteId); const hit = Object.assign({}, c, { cached: true }); hit.liveSoundPending = liveSoundPendingOf(hit); return hit; }
   }
   // v4.6 页面优先：免费路线结果完整就直接交付，TikHub 一次不调
   if (pageComplete(page)) {
-    // v4.10 实况有声升级：页面路线实况流是无声变体（音频字段全 0），App 通道同一帖的流自带音频轨。
-    // 帖子含实况且页面流全部无声时，多调一次 TikHub 拿有声配对（合并规则有声胜无声）；预算拦住或调用失败，照常交付无声版。
-    const pgImgs = Array.isArray(page.images) ? page.images : [];
-    const hasLive = pgImgs.some((im) => im.liveStream);
-    const hasAudioLive = pgImgs.some((im) => im.liveStream && im.liveStream.audio);
-    if (hasLive && !hasAudioLive && TIKHUB_KEY) {
-      try {
-        tik = await parseViaTikhub(shareText, ctx);
-        console.log('[xhs] sound-upgrade tikhub live=' + (tik ? tik.images.filter((i) => i.liveStream).length : 0) + ' audioLive=' + (tik ? tik.images.filter((i) => i.liveStream && i.liveStream.audio).length : 0));
-      } catch (e) { console.log('[xhs] route=tikhub(sound) failed: ' + (e && e.message)); }
-    }
-    const merged = mergeResults(page, tik, url);
+    // v4.10.14 实况原声按需付费：页面完整直接交付（实况为无声版），不再预调 TikHub 买有声配对；
+    // 是否待升级由 liveSoundPending 标记，买家选实况功能时指令才调 /api/live-sound。
+    const merged = mergeResults(page, null, url);
     if (merged.media.length) {
       merged.noteId = noteId;
+      merged.liveSoundPending = liveSoundPendingOf(merged);
       console.log('[xhs] route=page-only images=' + merged.stats.images + ' videos=' + merged.stats.videos + ' livePairs=' + merged.stats.livePairs + ' comments=' + (merged.comments ? merged.comments.length : 0));
       if (noteId) cacheSet(noteId, merged).catch(() => {});
       return merged;
@@ -839,6 +903,7 @@ async function parseNote(url, ctx, rawText) {
   const merged = mergeResults(page, tik, url);
   if (!merged.media.length) throw new Error('没有解析到任何媒体');
   merged.noteId = noteId;
+  merged.liveSoundPending = liveSoundPendingOf(merged);
   console.log('[xhs] merged images=' + merged.stats.images + ' videos=' + merged.stats.videos + ' livePairs=' + merged.stats.livePairs + ' comments=' + (merged.comments ? merged.comments.length : 0));
   if (noteId) cacheSet(noteId, merged).catch(() => {});
   return merged;
@@ -1046,7 +1111,7 @@ async function showOrder(){
     if(d.status==='issued'){
       h+='<p class="ok">✅ 卡密已发放，复制后运行快捷指令即可激活：</p><div class="key">'+esc(d.card)+'</div><button id="cpb">复制卡密</button>';
       if(d.shortcutUrl)h+='<a href="'+esc(d.shortcutUrl)+'" target="_blank" style="text-decoration:none"><button class="ghost" style="margin-top:10px">📥 安装 LU小红书保存助手</button></a>';
-      h+='<p class="small">激活起 365 天有效，一人一卡。换设备请联系卖家解绑。</p>';
+      h+='<p class="small">激活起 365 天有效，一卡一台设备。换设备请联系客服。</p>';
       out.innerHTML=h;var cb=$('cpb');if(cb)cb.onclick=function(){copyText(d.card);cb.textContent='已复制 ✅'};
       stopPoll();return;
     }
@@ -1143,7 +1208,7 @@ details.card summary::-webkit-details-marker{display:none}
 <details class="card"><summary>🔥 今日热门帖子</summary><div id="hotBox" style="margin-top:10px">加载中…</div></details>
 <details class="card"><summary>⚠️ 今日失败记录</summary><div id="failBox" style="margin-top:10px">加载中…</div></details>
 <details class="card"><summary>⚙️ 版本 / 更新 / 定价</summary>
-<p style="margin-top:10px">latestVer <input id="cfgVer" type="number" step="0.1" style="width:80px"> 更新说明 <input id="cfgNote" style="width:240px"> 更新链接 <input id="cfgUrl" style="width:240px"> 年卡售价 ¥ <input id="cfgPrice" type="number" step="0.1" style="width:80px"> 每卡月付费预算 ¥ <input id="cfgBudget" type="number" step="0.1" style="width:80px"> 每卡日解析上限 <input id="cfgCap" type="number" step="1" style="width:80px"> <button onclick="saveCfg()">保存</button> <span id="cfgTip"></span></p>
+<p style="margin-top:10px">latestVer <input id="cfgVer" type="number" step="0.1" style="width:80px"> 内部备注（不显示给买家） <input id="cfgNote" style="width:240px"> 更新链接（新版 iCloud 链接，只在签名更新页里显示给已验卡买家，不直接下发） <input id="cfgUrl" placeholder="新版快捷指令 iCloud 链接" style="width:240px"> 年卡售价 ¥ <input id="cfgPrice" type="number" step="0.1" style="width:80px"> 每卡月付费预算 ¥ <input id="cfgBudget" type="number" step="0.1" style="width:80px"> 每卡日解析上限 <input id="cfgCap" type="number" step="1" style="width:80px"> <button onclick="saveCfg()">保存</button> <span id="cfgTip"></span></p>
 <p><label><input type="checkbox" id="cfgAppGate"> App 门禁（开启后解析必须经 LU Moment 校验，App 上架后再开）</label></p>
 <p>取卡页安装链接 <input id="cfgSCUrl" style="width:340px" placeholder="最终销售版快捷指令 iCloud 链接（填了买家取卡后能看到安装按钮）"> <span class="sub">改完点上面「保存」一起生效</span></p>
 </details>
@@ -1188,7 +1253,7 @@ async function loadCfg(){const d=await api('/api/admin/app-config');if(d.ok&&d.c
 async function saveCfg(){const d=await api('/api/admin/app-config',{method:'POST',body:JSON.stringify({latestVer:parseFloat(cfgVer.value)||0,updateNote:cfgNote.value,updateUrl:cfgUrl.value.trim(),priceRmb:parseFloat(cfgPrice.value)||25.9,paidBudgetRmb:parseFloat(cfgBudget.value)||0,dailyCap:parseInt(cfgCap.value)||0,shortcutUrl:cfgSCUrl.value.trim(),appGate:cfgAppGate.checked})});cfgTip.textContent=d.ok?'已保存 ✅':'保存失败'}
 async function gen(){const d=await api('/api/admin/generate',{method:'POST',body:JSON.stringify({count:+n.value,note:note.value})});if(d.ok){newKeys.textContent=d.keys.join('\\n');refresh();loadStats()}else alert(d.error||'生成失败')}
 async function refresh(){const d=await api('/api/admin/cards'+(q.value?'?q='+encodeURIComponent(q.value):''));if(!d.ok){list.innerHTML='未登录';return}
-list.innerHTML='<table><tr><th>卡密</th><th>备注</th><th>状态</th><th>激活</th><th>到期</th><th>剩余</th><th>次数</th><th>累计成本</th><th>操作</th></tr>'+d.cards.map(function(c){var st=c.status==='revoked'?'已作废':(!c.activatedAt?'未激活':(c.daysLeft===0?'已过期':'使用中'))+(c.shareSuspect?' ⚠️疑似分享':'');return '<tr><td>'+esc(c.key)+'</td><td>'+esc(c.note||'')+'</td><td>'+st+'</td><td>'+esc(fmtT(c.activatedAt))+'</td><td>'+esc(fmtT(c.expiresAt))+'</td><td>'+(c.daysLeft==null?'-':c.daysLeft+'天')+'</td><td>'+(c.useCount||0)+'</td><td>'+fy(c.costTotal||0)+'</td><td><button class="ghost" onclick="rev(\\''+c.key+'\\')">'+(c.status==='revoked'?'恢复':'作废')+'</button> '+(c.activatedAt&&c.deviceId?'<button class="ghost" onclick="unb(\\''+c.key+'\\')">解绑</button> ':'')+'<button class="ghost" onclick="del(\\''+c.key+'\\')">删除</button></td></tr>'}).join('')+'</table>'}
+list.innerHTML='<table><tr><th>卡密</th><th>备注</th><th>状态</th><th>设备</th><th>激活</th><th>到期</th><th>剩余</th><th>次数</th><th>累计成本</th><th>操作</th></tr>'+d.cards.map(function(c){var st=c.status==='revoked'?'已作废':(!c.activatedAt?'未激活':(c.daysLeft===0?'已过期':'使用中'))+(c.shareSuspect?' ⚠️疑似分享':'');return '<tr><td>'+esc(c.key)+'</td><td>'+esc(c.note||'')+'</td><td>'+st+'</td><td>'+(c.deviceId?esc(String(c.deviceId).slice(0,12))+'…':'未绑定')+'</td><td>'+esc(fmtT(c.activatedAt))+'</td><td>'+esc(fmtT(c.expiresAt))+'</td><td>'+(c.daysLeft==null?'-':c.daysLeft+'天')+'</td><td>'+(c.useCount||0)+'</td><td>'+fy(c.costTotal||0)+'</td><td><button class="ghost" onclick="rev(\\''+c.key+'\\')">'+(c.status==='revoked'?'恢复':'作废')+'</button> '+(c.activatedAt&&c.deviceId?'<button class="ghost" onclick="unb(\\''+c.key+'\\')">解绑</button> ':'')+'<button class="ghost" onclick="del(\\''+c.key+'\\')">删除</button></td></tr>'}).join('')+'</table>'}
 async function rev(k){await api('/api/admin/revoke',{method:'POST',body:JSON.stringify({key:k})});refresh()}
 async function unb(k){if(!confirm('解绑这张卡的设备？解绑后买家可在任意设备重新激活，到期日不变。'))return;await api('/api/admin/unbind',{method:'POST',body:JSON.stringify({key:k})});refresh()}
 async function del(k){if(!confirm('永久删除这张卡？删了不能恢复。'))return;await api('/api/admin/delete',{method:'POST',body:JSON.stringify({key:k})});refresh()}
@@ -1241,6 +1306,26 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && u.pathname === '/privacy') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(PRIVACY_HTML);
+      return;
+    }
+    if (req.method === 'GET' && u.pathname === '/update') {
+      // v4.10.16 签名更新页：验签通过才露出后台 iCloud 更新链接（安装按钮）；无效/过期不露任何安装入口。
+      normalizeData();
+      const verified = verifyUpdateToken(u.searchParams.get('t'));
+      let inner;
+      if (!verified) {
+        inner = '<p>链接已过期，请重新打开指令获取更新。</p>';
+      } else {
+        const latestVer = (data.appConfig && data.appConfig.latestVer) || verified.payload.v || 0;
+        const installUrl = String((data.appConfig && data.appConfig.updateUrl) || '').trim();
+        inner = '<h1>发现新版本：v' + escHtml(latestVer) + '</h1>'
+          + '<p>更新教程：先删除旧版指令，再安装新版；名称保持「📕LU红书助手」不要改名。</p>'
+          + (installUrl
+            ? '<a class="btn" href="' + escHtml(installUrl) + '">安装新版</a>'
+            : '<p>系统繁忙，请稍后再试</p>');
+      }
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(updatePageHtml(inner));
       return;
     }
     if (req.method === 'GET' && u.pathname === '/claim') {
@@ -1333,7 +1418,7 @@ const server = http.createServer(async (req, res) => {
       if (!card.activatedAt) {
         card.activatedAt = new Date().toISOString();
         card.expiresAt = new Date(Date.now() + 365 * 86400000).toISOString();
-        // 设备码由服务器生成并回传，快捷指令把它连同卡号存进 LU-XHS-license.txt，下次带回来即可
+        // 绑定 App 上报的稳定 deviceId（存钥匙串）；未上报则服务器生成并回传，App 存下
         card.deviceId = b.deviceId || genDeviceId();
         card.prevDeviceId = null; card.deviceRotatedAt = Date.now(); card.shareSuspect = false; card.lastCurrentIp = null;
         const ab = dayBucket(dayKeyOf(Date.now())); ab.activations++;
@@ -1345,11 +1430,12 @@ const server = http.createServer(async (req, res) => {
         card.deviceId = b.deviceId || genDeviceId();
         card.prevDeviceId = null; card.deviceRotatedAt = Date.now(); card.shareSuspect = false; card.lastCurrentIp = null;
       } else if (b.deviceId && card.deviceId !== b.deviceId) {
-        return json(res, 403, { ok: 'false', error: '该卡密已绑定其他设备，一人一卡' });
+        return json(res, 403, { ok: 'false', error: DEVICE_ERR });
       } else if (!b.deviceId) {
-        // 防共享：已激活的卡只凭卡号不能再取回设备码，必须由卖家在后台解绑后才能重新激活
-        return json(res, 403, { ok: 'false', error: '该卡密已激活并绑定其他设备，如是本人换机/重装，请联系卖家解绑后重试' });
+        // 已绑定且未带 deviceId：只凭卡号不能取回绑定，换设备须客服后台解绑后在新设备激活
+        return json(res, 403, { ok: 'false', error: DEVICE_ERR });
       }
+      b.deviceId = card.deviceId;
       touchCardMeta(card, { ip: cIp, model: cModel, os: cOs });
       const v = validateCard(b, cIp);
       if (v.error) return json(res, v.code, { ok: 'false', error: v.error, expiresAt: v.expiresAt, expireDate: v.expiresAt, daysLeft: v.daysLeft });
@@ -1364,23 +1450,12 @@ const server = http.createServer(async (req, res) => {
       const cIp = clientIpOf(req), cModel = typeof b.model === 'string' ? b.model : '', cOs = typeof b.os === 'string' ? b.os : '';
       const v = validateCard(b, cIp);
       if (v.error) return json(res, v.code, { ok: 'false', error: v.error, daysLeft: v.daysLeft ?? null, expiresAt: v.expiresAt ?? null, expireDate: v.expiresAt ?? null });
-      if (!v.card.activatedAt) return json(res, 403, { ok: 'false', error: '卡密尚未激活，请先激活' });
+      if (!v.card.activatedAt || !v.card.deviceId) return json(res, 403, { ok: 'false', error: '卡密尚未激活，请先激活' });
       // expireDate 是规格书 §1.3 的字段名，LU 代码用 expiresAt —— 两个都回，值相同（差异已记录）
-      const out = { ok: 'true', expiresAt: v.card.expiresAt, expireDate: v.card.expiresAt, daysLeft: daysLeftOf(v.card), latestVer: (data.appConfig && data.appConfig.latestVer) || 0, updateNote: (data.appConfig && data.appConfig.updateNote) || '', updateUrl: (data.appConfig && data.appConfig.updateUrl) || '', updateCode: await currentUpdateCode() };
-      // 设备码轮换（仅 check、仅出示当前码时，与 LU 一致）：满 24 小时换新码，旧码降为宽限码，
-      // 响应带 newDeviceId 让指令回写许可文件；宽限码自愈时也带 newDeviceId=当前码。
-      let dirty = false;
-      if (v.devMatch === 'current' && Date.now() - (v.card.deviceRotatedAt || 0) >= 24 * 3600000) {
-        v.card.prevDeviceId = v.card.deviceId;
-        v.card.deviceId = genDeviceId();
-        v.card.deviceRotatedAt = Date.now();
-        out.newDeviceId = v.card.deviceId;
-        dirty = true;
-      } else if (v.healDeviceId) {
-        out.newDeviceId = v.healDeviceId;
-      }
+      const out = { ok: 'true', expiresAt: v.card.expiresAt, expireDate: v.card.expiresAt, daysLeft: daysLeftOf(v.card), latestVer: (data.appConfig && data.appConfig.latestVer) || 0, updateNote: '', updateUrl: signedUpdateUrl(req, v.card) };
+      // v4.10.13：deviceId 由 App 钥匙串稳定持有，不再轮换；check 只验绑定一致（validateCard 已拦不一致/缺失）。
+      out.deviceId = v.card.deviceId || null;
       touchCardMeta(v.card, { ip: cIp, model: cModel, os: cOs });
-      if (dirty) saveData(data);
       return json(res, 200, out);
     }
 
@@ -1454,7 +1529,7 @@ const server = http.createServer(async (req, res) => {
         normalizeData();
         const v = validateCard(body, clientIpOf(req));
         if (v.error) return json(res, v.code, { ok: 'false', error: v.error, daysLeft: v.daysLeft ?? null });
-        if (!v.card.activatedAt) return json(res, 403, { ok: 'false', error: '卡密尚未激活，请先激活' });
+        if (!v.card.activatedAt || !v.card.deviceId) return json(res, 403, { ok: 'false', error: '卡密尚未激活，请先激活' });
         touchCardMeta(v.card, { ip: clientIpOf(req), model: typeof body.model === 'string' ? body.model : '', os: typeof body.os === 'string' ? body.os : '' });
         body.__card = v.card;
       }
@@ -1463,7 +1538,7 @@ const server = http.createServer(async (req, res) => {
       if (!FREE_TEST && latestVer42 > 1) {
         const ver42 = parseFloat(body.ver);
         if (!(ver42 >= latestVer42)) {
-          return json(res, 426, { ok: 'false', error: '版本过旧，请更新后使用', latestVer: latestVer42, updateNote: (data.appConfig && data.appConfig.updateNote) || '', updateUrl: (data.appConfig && data.appConfig.updateUrl) || '', updateCode: await currentUpdateCode() });
+          return json(res, 426, { ok: 'false', error: '发现新版本：v' + (isFinite(ver42) ? ver42 : 0) + ' → v' + latestVer42 + '\n更新教程：先删除旧版指令，再安装新版；名称保持「📕LU红书助手」不要改名。', latestVer: latestVer42, updateNote: '', updateUrl: signedUpdateUrl(req, body.__card) });
         }
       }
       // v4.10.10 App 门禁验签（后台开启 + 环境变量有密钥时强制）
@@ -1497,18 +1572,8 @@ const server = http.createServer(async (req, res) => {
         if (!result || !Array.isArray(result.media) || !result.media.length) throw new Error('没有解析到任何媒体');
         for (const m of result.media) if (m && typeof m.url === 'string' && m.url.startsWith('http://')) m.url = 'https://' + m.url.slice(7); // v4.10.9 http→https
         // v4.2 分组返回：指令销售版可直接取 groups，省掉本地分类循环（逻辑藏服务器）
-        const groups42 = { images: [], video: null, videoOrigin: null, cover: null, live: [] };
-        const imgByIdx42 = [];
-        for (const m of result.media) {
-          if (m.type === 'image') {
-            imgByIdx42.push(m.url);
-            if (m.role === 'cover') { if (!groups42.cover) groups42.cover = m.url; }
-            else groups42.images.push(m.url);
-          } else if (m.role === 'video') groups42.video = m.url;
-          else if (m.role === 'video_origin') groups42.videoOrigin = m.url;
-          else if (m.role === 'live_video') groups42.live.push({ image: imgByIdx42[m.livePair] || null, video: m.url });
-        }
-        const resp = { ok: 'true', platform: 'xiaohongshu', media: result.media, groups: groups42, text: result.text, stats: result.stats, meta: result.meta || null, comments: result.comments || [], cached: !!result.cached };
+        const groups42 = buildGroups(result.media);
+        const resp = { ok: 'true', platform: 'xiaohongshu', media: result.media, groups: groups42, text: result.text, stats: result.stats, meta: result.meta || null, comments: result.comments || [], cached: !!result.cached, liveSoundPending: liveSoundPendingOf(result), liveSoundPendingText: liveSoundPendingOf(result) ? 'true' : 'false' };
         if (body.__card) {
           body.__card.useCount++;
           body.__card.lastUsedAt = new Date().toISOString();
@@ -1524,6 +1589,82 @@ const server = http.createServer(async (req, res) => {
         recordParse({ ok: false, card: body.__card || null, cardKey: body.__card ? body.__card.key : '', tikhubCalls: ctx.calls.length, cost: callCost(ctx.calls), ms: Date.now() - t0, error: e && e.message, url });
         saveData(data);
         // 买家侧只给净化文案（Jn 话术纪律：上游原始报错/内部细节绝不外露）；原始报错已记进上方 recordParse 的后台失败列表
+        return json(res, 422, { ok: 'false', error: '这个链接暂时没解析成功，可能是平台拦截或系统繁忙，请稍后重试，或换一条分享链接' });
+      }
+    }
+
+
+    // ---------- v4.10.14 实况原声按需付费 ----------
+    // 买家选实况照片/一键全存时指令才调；缓存有声版免费，预算拦住/上游失败照常交付无声版（ok:'true'，买家无感）
+    if (req.method === 'POST' && u.pathname === '/api/live-sound') {
+      const body = JSON.parse(await readBody(req) || '{}');
+      if (!FREE_TEST) {
+        normalizeData();
+        const v = validateCard(body, clientIpOf(req));
+        if (v.error) return json(res, v.code, { ok: 'false', error: v.error, daysLeft: v.daysLeft ?? null });
+        if (!v.card.activatedAt || !v.card.deviceId) return json(res, 403, { ok: 'false', error: '卡密尚未激活，请先激活' });
+        touchCardMeta(v.card, { ip: clientIpOf(req), model: typeof body.model === 'string' ? body.model : '', os: typeof body.os === 'string' ? body.os : '' });
+        body.__card = v.card;
+      }
+      if (!FREE_TEST && data.appConfig && data.appConfig.appGate && process.env.APP_GATE_SECRET) {
+        const gateUrl = extractLink(body.url || body.text || '');
+        const parts = String(body.appSig || '').split('.');
+        const ts = parseInt(parts[0], 10);
+        let gateOk = false;
+        if (gateUrl && ts && Math.abs(Date.now() / 1000 - ts) < 600 && parts[1]) {
+          const expect = crypto.createHmac('sha256', process.env.APP_GATE_SECRET)
+            .update(`${body.card}|${body.deviceId}|${gateUrl}|${ts}`).digest('hex');
+          gateOk = expect.length === parts[1].length && crypto.timingSafeEqual(Buffer.from(expect), Buffer.from(parts[1]));
+        }
+        if (!gateOk) return json(res, 403, { ok: 'false', error: '请先安装 LU Moment 后再使用' });
+      }
+      const url = extractLink(body.url || body.text || '');
+      if (!url) return json(res, 400, { ok: 'false', error: '没有找到链接' });
+      if (!XHS_HOSTS.test(url)) return json(res, 422, { ok: 'false', error: '只支持小红书链接' });
+      const t0 = Date.now();
+      const ctx = { calls: [], card: body.__card || null };
+      const shareText = (body.text && String(body.text).includes(url)) ? String(body.text) : url;
+      try {
+        // 1) 先拿基础结果（缓存优先；无缓存走 parseNote，页面完整时零付费）
+        let base = null;
+        const nid0 = noteIdFromUrl(url);
+        if (nid0) base = await cacheGet(nid0);
+        if (!base || !Array.isArray(base.media) || !base.media.length) base = await parseNote(url, ctx, shareText);
+        if (!base || !Array.isArray(base.media) || !base.media.length) throw new Error('没有解析到任何媒体');
+        let result = base;
+        let upgraded = false;
+        // 2) 无声才花钱：预算闸门在 tikhub() 内（¥0.10 计入每月封顶，TEST 卡免拦）；拦住/失败交付无声版
+        if (liveSoundPendingOf(base) && TIKHUB_KEY) {
+          try {
+            const tik = await parseViaTikhub(shareText, ctx);
+            if (tik) {
+              const tikMerged = mergeResults(null, tik, url);
+              const audioLive = tikMerged.media.filter((m) => m.role === 'live_video' && m.audio);
+              if (audioLive.length) {
+                let ai = 0;
+                const media = base.media.map((m) => {
+                  if (m.role !== 'live_video') return m;
+                  const a = audioLive[Math.min(ai++, audioLive.length - 1)];
+                  return { ...m, url: a.url, audio: true, ...(a.w ? { w: a.w } : {}), ...(a.h ? { h: a.h } : {}) };
+                });
+                result = { ...base, media };
+                upgraded = true;
+              }
+            }
+          } catch (e) { console.log('[xhs] live-sound tikhub failed: ' + (e && e.message)); }
+        }
+        result.liveSoundPending = liveSoundPendingOf(result);
+        const noteId = result.noteId || nid0 || null;
+        if (upgraded && noteId) cacheSet(noteId, result).catch(() => {});
+        for (const m of result.media) if (m && typeof m.url === 'string' && m.url.startsWith('http://')) m.url = 'https://' + m.url.slice(7);
+        const resp = { ok: 'true', platform: 'xiaohongshu', media: result.media, groups: buildGroups(result.media), text: result.text, stats: result.stats, meta: result.meta || null, comments: result.comments || [], cached: !!result.cached, liveSoundPending: result.liveSoundPending, liveSoundPendingText: result.liveSoundPending ? 'true' : 'false', soundUpgraded: upgraded };
+        if (body.__card) { saveData(data); resp.daysLeft = daysLeftOf(body.__card); resp.expiresAt = body.__card.expiresAt; }
+        recordParse({ ok: true, card: body.__card || null, cardKey: body.__card ? body.__card.key : '', tikhubCalls: ctx.calls.length, cost: callCost(ctx.calls), cached: !ctx.calls.length, saved: !ctx.calls.length ? COST_IMAGE_CALL : 0, ms: Date.now() - t0, noteId, title: result.text ? result.text.title : '', url });
+        saveData(data);
+        return json(res, 200, resp);
+      } catch (e) {
+        recordParse({ ok: false, card: body.__card || null, cardKey: body.__card ? body.__card.key : '', tikhubCalls: ctx.calls.length, cost: callCost(ctx.calls), ms: Date.now() - t0, error: e && e.message, url });
+        saveData(data);
         return json(res, 422, { ok: 'false', error: '这个链接暂时没解析成功，可能是平台拦截或系统繁忙，请稍后重试，或换一条分享链接' });
       }
     }
@@ -1652,4 +1793,4 @@ if (require.main === module) {
   initData().finally(() => server.listen(PORT, () => console.log('LU小红书保存助手 listening on ' + PORT + ', tikhub=' + (TIKHUB_KEY ? 'on' : 'off') + ', store=' + (USE_REDIS && redisReady ? 'redis' : 'file') + ', freeTest=' + FREE_TEST)));
 }
 
-module.exports = { parseViaPage, parseViaTikhub, parseNote, mergeResults, toOriginalImage, extractLink };
+module.exports = { parseViaPage, parseViaTikhub, parseNote, mergeResults, toOriginalImage, extractLink, liveSoundPendingOf, buildGroups, server, cacheGet, cacheSet, initData };
