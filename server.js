@@ -845,7 +845,7 @@ function buildGroups(media) {
   for (const m of media || []) {
     if (m.type === 'image') {
       imgByIdx.push(m.url);
-      if (m.role === 'cover') { if (!groups.cover) groups.cover = m.url; }
+      if (m.role === 'cover') { if (!groups.cover) groups.cover = m.url; if (!(media || []).some((x) => x.role === 'video' || x.role === 'video_origin')) groups.images.push(m.url); }
       else groups.images.push(m.url);
     } else if (m.role === 'video') groups.video = m.url;
     else if (m.role === 'video_origin') groups.videoOrigin = m.url;
