@@ -1413,8 +1413,8 @@ const server = http.createServer(async (req, res) => {
       normalizeData();
       const card = findCard(b.card);
       const cIp = clientIpOf(req), cModel = typeof b.model === 'string' ? b.model : '', cOs = typeof b.os === 'string' ? b.os : '';
-      if (!card) return json(res, 404, { ok: 'false', error: '卡密不存在，请检查后重试' });
-      if (card.status === 'revoked') return json(res, 403, { ok: 'false', error: '该卡密已被作废，请联系卖家' });
+      if (!card) return json(res, 200, { ok: 'false', error: '卡密不存在，请检查后重试' });
+      if (card.status === 'revoked') return json(res, 200, { ok: 'false', error: '该卡密已被作废，请联系卖家' });
       if (!card.activatedAt) {
         card.activatedAt = new Date().toISOString();
         card.expiresAt = new Date(Date.now() + 365 * 86400000).toISOString();
@@ -1430,15 +1430,15 @@ const server = http.createServer(async (req, res) => {
         card.deviceId = b.deviceId || genDeviceId();
         card.prevDeviceId = null; card.deviceRotatedAt = Date.now(); card.shareSuspect = false; card.lastCurrentIp = null;
       } else if (b.deviceId && card.deviceId !== b.deviceId) {
-        return json(res, 403, { ok: 'false', error: DEVICE_ERR });
+        return json(res, 200, { ok: 'false', error: DEVICE_ERR });
       } else if (!b.deviceId) {
         // 已绑定且未带 deviceId：只凭卡号不能取回绑定，换设备须客服后台解绑后在新设备激活
-        return json(res, 403, { ok: 'false', error: DEVICE_ERR });
+        return json(res, 200, { ok: 'false', error: DEVICE_ERR });
       }
       b.deviceId = card.deviceId;
       touchCardMeta(card, { ip: cIp, model: cModel, os: cOs });
       const v = validateCard(b, cIp);
-      if (v.error) return json(res, v.code, { ok: 'false', error: v.error, expiresAt: v.expiresAt, expireDate: v.expiresAt, daysLeft: v.daysLeft });
+      if (v.error) return json(res, 200, { ok: 'false', error: v.error, expiresAt: v.expiresAt, expireDate: v.expiresAt, daysLeft: v.daysLeft });
       saveData(data);
       return json(res, 200, { ok: 'true', deviceId: card.deviceId, activatedAt: card.activatedAt, expiresAt: card.expiresAt, expireDate: card.expiresAt, daysLeft: daysLeftOf(card), message: `激活成功，年卡剩余 ${daysLeftOf(card)} 天` });
     }
@@ -1449,8 +1449,8 @@ const server = http.createServer(async (req, res) => {
       normalizeData();
       const cIp = clientIpOf(req), cModel = typeof b.model === 'string' ? b.model : '', cOs = typeof b.os === 'string' ? b.os : '';
       const v = validateCard(b, cIp);
-      if (v.error) return json(res, v.code, { ok: 'false', error: v.error, daysLeft: v.daysLeft ?? null, expiresAt: v.expiresAt ?? null, expireDate: v.expiresAt ?? null });
-      if (!v.card.activatedAt || !v.card.deviceId) return json(res, 403, { ok: 'false', error: '卡密尚未激活，请先激活' });
+      if (v.error) return json(res, 200, { ok: 'false', error: v.error, daysLeft: v.daysLeft ?? null, expiresAt: v.expiresAt ?? null, expireDate: v.expiresAt ?? null });
+      if (!v.card.activatedAt || !v.card.deviceId) return json(res, 200, { ok: 'false', error: '卡密尚未激活，请先激活' });
       // expireDate 是规格书 §1.3 的字段名，LU 代码用 expiresAt —— 两个都回，值相同（差异已记录）
       const out = { ok: 'true', expiresAt: v.card.expiresAt, expireDate: v.card.expiresAt, daysLeft: daysLeftOf(v.card), latestVer: (data.appConfig && data.appConfig.latestVer) || 0, updateNote: '', updateUrl: signedUpdateUrl(req, v.card) };
       // v4.10.13：deviceId 由 App 钥匙串稳定持有，不再轮换；check 只验绑定一致（validateCard 已拦不一致/缺失）。
@@ -1529,7 +1529,7 @@ const server = http.createServer(async (req, res) => {
         normalizeData();
         const v = validateCard(body, clientIpOf(req));
         if (v.error) return json(res, v.code, { ok: 'false', error: v.error, daysLeft: v.daysLeft ?? null });
-        if (!v.card.activatedAt || !v.card.deviceId) return json(res, 403, { ok: 'false', error: '卡密尚未激活，请先激活' });
+        if (!v.card.activatedAt || !v.card.deviceId) return json(res, 200, { ok: 'false', error: '卡密尚未激活，请先激活' });
         touchCardMeta(v.card, { ip: clientIpOf(req), model: typeof body.model === 'string' ? body.model : '', os: typeof body.os === 'string' ? body.os : '' });
         body.__card = v.card;
       }
@@ -1602,7 +1602,7 @@ const server = http.createServer(async (req, res) => {
         normalizeData();
         const v = validateCard(body, clientIpOf(req));
         if (v.error) return json(res, v.code, { ok: 'false', error: v.error, daysLeft: v.daysLeft ?? null });
-        if (!v.card.activatedAt || !v.card.deviceId) return json(res, 403, { ok: 'false', error: '卡密尚未激活，请先激活' });
+        if (!v.card.activatedAt || !v.card.deviceId) return json(res, 200, { ok: 'false', error: '卡密尚未激活，请先激活' });
         touchCardMeta(v.card, { ip: clientIpOf(req), model: typeof body.model === 'string' ? body.model : '', os: typeof body.os === 'string' ? body.os : '' });
         body.__card = v.card;
       }
