@@ -1531,7 +1531,7 @@ const server = http.createServer(async (req, res) => {
         const v = validateCard(body, clientIpOf(req));
         if (v.error) return json(res, v.code, { ok: 'false', error: v.error, daysLeft: v.daysLeft ?? null });
         if (!v.card.activatedAt) return json(res, 200, { ok: 'false', error: '卡密尚未激活，请先激活' });
-      if (!v.card.deviceId && b.deviceId) { v.card.deviceId = b.deviceId; saveData(data); }
+        if (!v.card.deviceId && body.deviceId) { v.card.deviceId = body.deviceId; saveData(data); }
         touchCardMeta(v.card, { ip: clientIpOf(req), model: typeof body.model === 'string' ? body.model : '', os: typeof body.os === 'string' ? body.os : '' });
         body.__card = v.card;
       }
@@ -1605,7 +1605,7 @@ const server = http.createServer(async (req, res) => {
         const v = validateCard(body, clientIpOf(req));
         if (v.error) return json(res, v.code, { ok: 'false', error: v.error, daysLeft: v.daysLeft ?? null });
         if (!v.card.activatedAt) return json(res, 200, { ok: 'false', error: '卡密尚未激活，请先激活' });
-      if (!v.card.deviceId && b.deviceId) { v.card.deviceId = b.deviceId; saveData(data); }
+        if (!v.card.deviceId && body.deviceId) { v.card.deviceId = body.deviceId; saveData(data); }
         touchCardMeta(v.card, { ip: clientIpOf(req), model: typeof body.model === 'string' ? body.model : '', os: typeof body.os === 'string' ? body.os : '' });
         body.__card = v.card;
       }
