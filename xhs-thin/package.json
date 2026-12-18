@@ -1,0 +1,8 @@
+{
+  "main": "server.js",
+  "name": "lu-xhs-thin",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "version": "1.0.0"
+}
