@@ -1396,7 +1396,7 @@ const PRIVACY_HTML = `<!DOCTYPE html>
 </div></div></body></html>`;
 
 // v4122: /healthz 状态接口（build/platformHealth/lastTraces/counts，不含卡密/链接）
-const BUILD = 'v4126-thin8';
+const BUILD = 'v4126-thin9';
 const traceRing = [];
 const platformHealth = {};
 const healthCounts = { activateOk: 0, activateFail: 0, checkOk: 0, checkFail: 0, parseOk: 0, parseFail: 0 };
@@ -1559,7 +1559,7 @@ function imgPngPlanUrl(origin, url, w, h) {
   if (px > IMG_PNG_MAX_PIXELS) return url;
   return origin + '/api/img-png?t=' + signImgPngToken(url, !px);
 }
-// ---------- v4126-thin8 视频预览拼图（Jn 2026-12-19：和 LU 那边一样） ----------
+// ---------- v4126-thin9 视频预览拼图（Jn 2026-12-19：和 LU 那边一样） ----------
 // 图文笔记图片拼格、视频笔记抽帧拼格，服务器 ffmpeg 生成 PNG，指令只存
 // albumItems 一项不用改。格 360x360 正方形裁切；2 张 2x1、3-4 张 2x2、
 // 5-6 张 3x2、7-9 张 3x3，不足格黑底补齐（不重复图片冒充内容）；单图不拼，
@@ -1607,7 +1607,7 @@ function collageGrid(n) {
   return { cols: 3, rows: 3 };
 }
 async function fetchCapped(url, cap) {
-  const r = await fetch(url, { headers: { 'User-Agent': UA, 'Accept': '*/*' } });
+  const r = await fetch(url, { headers: { 'User-Agent': UA, 'Referer': 'https://www.xiaohongshu.com/', 'Accept': '*/*' }, signal: AbortSignal.timeout(60000) });
   if (!r.ok || !r.body) throw new Error('upstream HTTP ' + r.status);
   if (r.url && r.url !== url && !imgPngHostAllowed(r.url)) throw new Error('redirect host not allowed');
   const chunks = [];
@@ -1621,13 +1621,19 @@ async function fetchCapped(url, cap) {
 }
 function runFfmpeg(args, timeoutMs) {
   return new Promise((resolve, reject) => {
-    let ff;
-    try { ff = spawn(FFMPEG_BIN, args); } catch (e) { return reject(e); }
+    let ff, timedOut = false, settled = false;
+    const done = (fn, v) => { if (!settled) { settled = true; fn(v); } };
+    try { ff = spawn(FFMPEG_BIN, args); } catch (e) { return reject(new Error('ffmpeg spawn fail ' + (e && e.message))); }
     let err = '';
-    const to = setTimeout(() => { try { ff.kill('SIGKILL'); } catch {} reject(new Error('ffmpeg timeout')); }, timeoutMs);
+    const to = setTimeout(() => { timedOut = true; try { ff.kill('SIGKILL'); } catch {} }, timeoutMs);
     ff.stderr.on('data', (d) => { if (err.length < 65536) err += d; });
-    ff.on('error', (e) => { clearTimeout(to); reject(e); });
-    ff.on('close', (code) => { clearTimeout(to); code === 0 ? resolve(err) : reject(new Error('ffmpeg exit ' + code + ' ' + sanitizeFfmpegErr(err))); });
+    ff.on('error', (e) => { clearTimeout(to); done(reject, new Error('ffmpeg spawn error ' + (e && e.code || '') + ' ' + (e && e.message) + ' ' + sanitizeFfmpegErr(err))); });
+    ff.on('close', (code, signal) => {
+      clearTimeout(to);
+      if (code === 0 && !timedOut) return done(resolve, err);
+      done(reject, new Error('ffmpeg exit=' + code + ' signal=' + (signal || 'none')
+        + ' timeout=' + (timedOut ? timeoutMs + 'ms' : 'no') + ' ' + sanitizeFfmpegErr(err)));
+    });
   });
 }
 // thin8：sns-video CDN 可能校验请求头，ffmpeg 直读必须带浏览器 UA + Referer，
@@ -1647,7 +1653,7 @@ async function probeDurationSec(url) {
       let ff;
       try { ff = spawn(FFMPEG_BIN, ['-v', 'info'].concat(ffmpegHttpInputArgs(url))); } catch { return resolve(''); }
       let out = '';
-      const to = setTimeout(() => { try { ff.kill('SIGKILL'); } catch {} resolve(out); }, 20000);
+      const to = setTimeout(() => { try { ff.kill('SIGKILL'); } catch {} resolve(out); }, 6000);
       ff.stderr.on('data', (d) => { if (out.length < 65536) out += d; });
       ff.on('error', () => { clearTimeout(to); resolve(out); });
       ff.on('close', () => { clearTimeout(to); resolve(out); });
@@ -1696,36 +1702,49 @@ async function buildCollageFile(p, dst) {
         '-compression_level', '1', '-pred', 'up', '-pix_fmt', 'rgb24', '-f', 'image2', '-vcodec', 'png', tmpOut);
       await runFfmpeg(args, 90000);
     } else {
-      // thin8 逐帧抽取：单帧失败跳过，至少 4 帧拼格、不足黑底补；
-      // 探测不到时长用固定时间点兜底。-ss 在 -i 前快速定位。
+      // thin9 逐帧抽取：thin8 真机 0/9、1.6 秒放弃、exit null（信号杀死），
+      // 3 路并行 ffmpeg 在 Render Free 512MB 上疑似 OOM。改顺序抽帧（同时
+      // 只跑 1 个 ffmpeg），先把视频下载到 /tmp 本地抽（上限 100MB、带
+      // UA/Referer），下载失败/超限再 http 直读逐帧。固定时间点优先，
+      // 时长探测只作长视频 spread 优化，探测失败绝不降级。
       const probe = await probeDurationSec(p.v);
       const dur = probe.dur;
       const times = dur > 0
         ? Array.from({ length: 9 }, (_, i) => Math.max(0.1, dur * (i + 0.5) / 9))
-        : [0.5, 2, 4, 6, 8, 10, 13, 16, 20];
+        : [0.3, 0.8, 1.3, 1.8, 2.4, 3.2, 5, 8, 12];
+      let localVideo = '';
+      try {
+        const buf = await fetchCapped(p.v, 100 * 1024 * 1024);
+        localVideo = '/tmp/lu-xhs-collage-video-' + process.pid;
+        fs.writeFileSync(localVideo, buf);
+        tmpIns.push(localVideo);
+        inBytes = buf.length;
+      } catch (e) { localVideo = ''; }
       const frameFiles = [];
-      let frameErr = probe.err || '';
-      let nextIdx = 0;
-      const grabOne = async () => {
-        while (nextIdx < times.length) {
-          const i = nextIdx++;
-          const f = '/tmp/lu-xhs-collage-frame-' + process.pid + '-' + i + '.png';
-          tmpIns.push(f);
-          try {
-            await runFfmpeg(['-v', 'error', '-y', '-threads', '1', '-ss', times[i].toFixed(2)]
-              .concat(ffmpegHttpInputArgs(p.v))
-              .concat(['-frames:v', '1', '-vf', 'scale=360:360:force_original_aspect_ratio=increase,crop=360:360,setsar=1',
-                '-compression_level', '1', '-pred', 'up', '-pix_fmt', 'rgb24', '-f', 'image2', '-vcodec', 'png', f]), 40000);
-            const st = fs.statSync(f);
-            if (st.size > 512) frameFiles[i] = f;
-          } catch (e) { frameErr = sanitizeFfmpegErr(e && e.message); }
-        }
-      };
-      await Promise.all([grabOne(), grabOne(), grabOne()]);
+      const frameErrs = [];
+      const deadline = Date.now() + 150000;
+      for (let i = 0; i < times.length; i++) {
+        if (Date.now() > deadline) { frameErrs.push('t=' + times[i] + ' deadline'); break; }
+        const f = '/tmp/lu-xhs-collage-frame-' + process.pid + '-' + i + '.png';
+        tmpIns.push(f);
+        const inputArgs = localVideo ? ['-i', localVideo] : ffmpegHttpInputArgs(p.v);
+        try {
+          await runFfmpeg(['-v', 'error', '-y', '-threads', '1', '-ss', times[i].toFixed(2)]
+            .concat(inputArgs)
+            .concat(['-an', '-frames:v', '1', '-vf', 'scale=360:360:force_original_aspect_ratio=increase,crop=360:360,setsar=1',
+              '-compression_level', '1', '-pred', 'up', '-pix_fmt', 'rgb24', '-f', 'image2', '-vcodec', 'png', f]), 30000);
+          let st = null;
+          try { st = fs.statSync(f); } catch {}
+          if (st && st.size > 512) frameFiles[i] = f;
+          else frameErrs.push('t=' + times[i].toFixed(2) + ' no frame (past end?)');
+        } catch (e) { frameErrs.push('t=' + times[i] + ' ' + sanitizeFfmpegErr(e && e.message)); }
+      }
       const got = frameFiles.filter(Boolean);
       if (got.length < 4) {
-        const e = new Error('frames ' + got.length + '/9 ' + frameErr);
-        e.failStage = dur > 0 ? 'frame' : 'probe';
+        const e = new Error('frames ' + got.length + '/9 dl=' + (localVideo ? 'local' : 'http')
+          + ' dur=' + (dur || 0) + ' first: ' + (frameErrs[0] || probe.err || '')
+          + ' last: ' + (frameErrs[frameErrs.length - 1] || ''));
+        e.failStage = 'frame';
         throw e;
       }
       tiles = got.length;
@@ -1754,7 +1773,7 @@ async function buildCollageFile(p, dst) {
     try { fs.unlinkSync(tmpOut); } catch {}
     lastCollageFail = { at: new Date().toISOString(), kind: p.k,
       failStage: (e && e.failStage) || 'tile',
-      failMsg: sanitizeFfmpegErr(e && e.message) };
+      failMsg: String((e && e.message) || '').replace(/https?:\/\/\S+/g, '[url]').replace(/\s+/g, ' ').trim().slice(-300) };
     console.log('[collage] build FAIL kind=' + p.k + ' stage=' + lastCollageFail.failStage + ' ' + lastCollageFail.failMsg.slice(0, 80));
     return null;
   } finally {
@@ -1969,7 +1988,7 @@ const server = http.createServer(async (req, res) => {
       return rs.pipe(res);
     }
 
-    // v4126-thin8 视频预览拼图：验签 + 白名单 + 串行生成 + 成品缓存 6h 流式
+    // v4126-thin9 视频预览拼图：验签 + 白名单 + 串行生成 + 成品缓存 6h 流式
     // 下发；生成失败/无 ffmpeg 降级第一张或封面原图，保存不失败。
     if (req.method === 'GET' && u.pathname === '/api/collage') {
       const p = verifyCollageToken(u.searchParams.get('t'));
