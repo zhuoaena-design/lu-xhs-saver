@@ -1396,7 +1396,7 @@ const PRIVACY_HTML = `<!DOCTYPE html>
 </div></div></body></html>`;
 
 // v4122: /healthz 状态接口（build/platformHealth/lastTraces/counts，不含卡密/链接）
-const BUILD = 'v4126-thin7';
+const BUILD = 'v4126-thin8';
 const traceRing = [];
 const platformHealth = {};
 const healthCounts = { activateOk: 0, activateFail: 0, checkOk: 0, checkFail: 0, parseOk: 0, parseFail: 0 };
@@ -1559,7 +1559,7 @@ function imgPngPlanUrl(origin, url, w, h) {
   if (px > IMG_PNG_MAX_PIXELS) return url;
   return origin + '/api/img-png?t=' + signImgPngToken(url, !px);
 }
-// ---------- v4126-thin7 缩略图拼图（Jn 2026-12-19：和 LU 那边一样） ----------
+// ---------- v4126-thin8 视频预览拼图（Jn 2026-12-19：和 LU 那边一样） ----------
 // 图文笔记图片拼格、视频笔记抽帧拼格，服务器 ffmpeg 生成 PNG，指令只存
 // albumItems 一项不用改。格 360x360 正方形裁切；2 张 2x1、3-4 张 2x2、
 // 5-6 张 3x2、7-9 张 3x3，不足格黑底补齐（不重复图片冒充内容）；单图不拼，
@@ -1567,7 +1567,7 @@ function imgPngPlanUrl(origin, url, w, h) {
 // 下载，失败降级封面；无 ffmpeg 降级第一张/封面原图，保存不失败。成品磁盘
 // 缓存 6h + 与转 PNG 共用串行队列 + 同内容合并，模式同 img-png。
 let lastCollage = null;
-let lastCollagePlan = null; // thin7 拼图计划诊断（不含完整地址/卡密）
+let lastCollagePlan = null; // thin7 起拼图计划诊断（不含完整地址/卡密）
 const collageInflight = new Map();
 function ffmpegQueue(fn) {
   const job = imgPngChain.then(fn);
@@ -1627,15 +1627,25 @@ function runFfmpeg(args, timeoutMs) {
     const to = setTimeout(() => { try { ff.kill('SIGKILL'); } catch {} reject(new Error('ffmpeg timeout')); }, timeoutMs);
     ff.stderr.on('data', (d) => { if (err.length < 65536) err += d; });
     ff.on('error', (e) => { clearTimeout(to); reject(e); });
-    ff.on('close', (code) => { clearTimeout(to); code === 0 ? resolve(err) : reject(new Error('ffmpeg exit ' + code)); });
+    ff.on('close', (code) => { clearTimeout(to); code === 0 ? resolve(err) : reject(new Error('ffmpeg exit ' + code + ' ' + sanitizeFfmpegErr(err))); });
   });
 }
+// thin8：sns-video CDN 可能校验请求头，ffmpeg 直读必须带浏览器 UA + Referer，
+// 否则 403/断流（thin7 真机抽帧失败降级封面）。重定向由 ffmpeg http 层跟随。
+const FFMPEG_HTTP_HEADERS = 'User-Agent: ' + UA + '\r\nReferer: https://www.xiaohongshu.com/\r\nAccept: */*\r\n';
+function ffmpegHttpInputArgs(url) {
+  return ['-headers', FFMPEG_HTTP_HEADERS, '-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5', '-i', url];
+}
+function sanitizeFfmpegErr(err) {
+  return String(err || '').replace(/https?:\/\/\S+/g, '[url]').replace(/\s+/g, ' ').trim().slice(-120);
+}
+let lastCollageFail = null; // thin8 最近一次拼图失败阶段（脱敏，不含地址）
 // 视频时长：无 ffprobe，用 ffmpeg -i 的 stderr Duration 行；拿不到返回 0
 async function probeDurationSec(url) {
   try {
     const err = await new Promise((resolve) => {
       let ff;
-      try { ff = spawn(FFMPEG_BIN, ['-v', 'info', '-i', url]); } catch { return resolve(''); }
+      try { ff = spawn(FFMPEG_BIN, ['-v', 'info'].concat(ffmpegHttpInputArgs(url))); } catch { return resolve(''); }
       let out = '';
       const to = setTimeout(() => { try { ff.kill('SIGKILL'); } catch {} resolve(out); }, 20000);
       ff.stderr.on('data', (d) => { if (out.length < 65536) out += d; });
@@ -1643,9 +1653,9 @@ async function probeDurationSec(url) {
       ff.on('close', () => { clearTimeout(to); resolve(out); });
     });
     const m = /Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/.exec(err);
-    if (!m) return 0;
-    return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]);
-  } catch { return 0; }
+    if (!m) return { dur: 0, err: sanitizeFfmpegErr(err) };
+    return { dur: Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]), err: '' };
+  } catch (e) { return { dur: 0, err: sanitizeFfmpegErr(e && e.message) }; }
 }
 async function buildCollageFile(p, dst) {
   const tmpOut = dst + '.tmp' + process.pid;
@@ -1655,7 +1665,9 @@ async function buildCollageFile(p, dst) {
     if (p.k === 'img') {
       const bufs = [];
       for (const u of p.imgs) {
-        const buf = await fetchCapped(u, IMG_PNG_DOWNLOAD_CAP);
+        let buf;
+        try { buf = await fetchCapped(u, IMG_PNG_DOWNLOAD_CAP); }
+        catch (e) { e.failStage = 'download'; throw e; }
         inBytes += buf.length;
         bufs.push(buf);
       }
@@ -1684,12 +1696,54 @@ async function buildCollageFile(p, dst) {
         '-compression_level', '1', '-pred', 'up', '-pix_fmt', 'rgb24', '-f', 'image2', '-vcodec', 'png', tmpOut);
       await runFfmpeg(args, 90000);
     } else {
-      const dur = await probeDurationSec(p.v);
-      const fps = dur > 0 ? (9 / dur) : 0.5; // 时长未知按每 2 秒一帧兜底
-      await runFfmpeg(['-v', 'error', '-y', '-threads', '2', '-i', p.v,
-        '-vf', 'fps=' + fps.toFixed(6) + ',scale=360:360:force_original_aspect_ratio=increase,crop=360:360,setsar=1,tile=3x3',
-        '-frames:v', '1', '-compression_level', '1', '-pred', 'up', '-pix_fmt', 'rgb24',
-        '-f', 'image2', '-vcodec', 'png', tmpOut], 120000);
+      // thin8 逐帧抽取：单帧失败跳过，至少 4 帧拼格、不足黑底补；
+      // 探测不到时长用固定时间点兜底。-ss 在 -i 前快速定位。
+      const probe = await probeDurationSec(p.v);
+      const dur = probe.dur;
+      const times = dur > 0
+        ? Array.from({ length: 9 }, (_, i) => Math.max(0.1, dur * (i + 0.5) / 9))
+        : [0.5, 2, 4, 6, 8, 10, 13, 16, 20];
+      const frameFiles = [];
+      let frameErr = probe.err || '';
+      let nextIdx = 0;
+      const grabOne = async () => {
+        while (nextIdx < times.length) {
+          const i = nextIdx++;
+          const f = '/tmp/lu-xhs-collage-frame-' + process.pid + '-' + i + '.png';
+          tmpIns.push(f);
+          try {
+            await runFfmpeg(['-v', 'error', '-y', '-threads', '1', '-ss', times[i].toFixed(2)]
+              .concat(ffmpegHttpInputArgs(p.v))
+              .concat(['-frames:v', '1', '-vf', 'scale=360:360:force_original_aspect_ratio=increase,crop=360:360,setsar=1',
+                '-compression_level', '1', '-pred', 'up', '-pix_fmt', 'rgb24', '-f', 'image2', '-vcodec', 'png', f]), 40000);
+            const st = fs.statSync(f);
+            if (st.size > 512) frameFiles[i] = f;
+          } catch (e) { frameErr = sanitizeFfmpegErr(e && e.message); }
+        }
+      };
+      await Promise.all([grabOne(), grabOne(), grabOne()]);
+      const got = frameFiles.filter(Boolean);
+      if (got.length < 4) {
+        const e = new Error('frames ' + got.length + '/9 ' + frameErr);
+        e.failStage = dur > 0 ? 'frame' : 'probe';
+        throw e;
+      }
+      tiles = got.length;
+      const { cols, rows } = collageGrid(got.length);
+      const args = ['-v', 'error', '-y', '-threads', '1'];
+      got.forEach((f) => args.push('-i', f));
+      const pads = cols * rows - got.length;
+      for (let i = 0; i < pads; i++) args.push('-f', 'lavfi', '-i', 'color=c=black:size=360x360');
+      const filters = [];
+      for (let i = 0; i < cols * rows; i++) filters.push('[' + i + ':v]setsar=1[t' + i + ']');
+      const layout = [];
+      for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) layout.push((c * 360) + '_' + (r * 360));
+      filters.push(Array.from({ length: cols * rows }, (_, i) => '[t' + i + ']').join('')
+        + 'xstack=inputs=' + (cols * rows) + ':layout=' + layout.join('|') + '[out]');
+      args.push('-filter_complex', filters.join(';'), '-map', '[out]', '-frames:v', '1',
+        '-compression_level', '1', '-pred', 'up', '-pix_fmt', 'rgb24', '-f', 'image2', '-vcodec', 'png', tmpOut);
+      try { await runFfmpeg(args, 60000); }
+      catch (e) { e.failStage = 'tile'; throw e; }
     }
     const fd = fs.openSync(tmpOut, 'r'); const head = Buffer.alloc(12); fs.readSync(fd, head, 0, 12, 0); fs.closeSync(fd);
     if (imgMagicFormat(head) !== 'png') throw new Error('collage magic mismatch');
@@ -1698,7 +1752,10 @@ async function buildCollageFile(p, dst) {
     return { file: dst, size: st.size, tiles, inBytes };
   } catch (e) {
     try { fs.unlinkSync(tmpOut); } catch {}
-    console.log('[collage] build FAIL kind=' + p.k + ' ' + String((e && e.message) || e).slice(0, 80));
+    lastCollageFail = { at: new Date().toISOString(), kind: p.k,
+      failStage: (e && e.failStage) || 'tile',
+      failMsg: sanitizeFfmpegErr(e && e.message) };
+    console.log('[collage] build FAIL kind=' + p.k + ' stage=' + lastCollageFail.failStage + ' ' + lastCollageFail.failMsg.slice(0, 80));
     return null;
   } finally {
     tmpIns.forEach((f) => { try { fs.unlinkSync(f); } catch {} });
@@ -1912,7 +1969,7 @@ const server = http.createServer(async (req, res) => {
       return rs.pipe(res);
     }
 
-    // v4126-thin7 缩略图拼图：验签 + 白名单 + 串行生成 + 成品缓存 6h 流式
+    // v4126-thin8 视频预览拼图：验签 + 白名单 + 串行生成 + 成品缓存 6h 流式
     // 下发；生成失败/无 ffmpeg 降级第一张或封面原图，保存不失败。
     if (req.method === 'GET' && u.pathname === '/api/collage') {
       const p = verifyCollageToken(u.searchParams.get('t'));
@@ -1927,10 +1984,23 @@ const server = http.createServer(async (req, res) => {
       }
       const fallbackUrl = p.k === 'img' ? p.imgs[0] : p.cover;
       if (fallbackUrl) {
+        const fbT0 = Date.now();
         try {
           const buf = await fetchCapped(fallbackUrl, IMG_PNG_DOWNLOAD_CAP);
           const fmt = imgMagicFormat(buf);
-          lastCollage = { at: new Date().toISOString(), kind: p.k, tiles: 1, inBytes: buf.length, outBytes: buf.length, ms: 0, cache: 0, fallback: 1 };
+          const fail = lastCollageFail || { failStage: collageUrlsOk ? 'tile' : 'download', failMsg: collageUrlsOk ? '' : 'host not allowed' };
+          // thin8 降级封面也转 PNG（thin3 规则），不下发 JPEG 原字节
+          if (fmt && fmt !== 'png' && fmt !== 'gif') {
+            const outPng = await transcodeImageToPngFile(buf, fmt);
+            if (outPng) {
+              lastCollage = { at: new Date().toISOString(), kind: p.k, tiles: 1, inBytes: buf.length, outBytes: outPng.size, ms: Date.now() - fbT0, cache: 0, fallback: 1, failStage: fail.failStage, failMsg: fail.failMsg };
+              res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': outPng.size, 'Cache-Control': 'private, max-age=3600' });
+              const rs = fs.createReadStream(outPng.file);
+              rs.on('error', () => { try { res.end(); } catch {} });
+              return rs.pipe(res);
+            }
+          }
+          lastCollage = { at: new Date().toISOString(), kind: p.k, tiles: 1, inBytes: buf.length, outBytes: buf.length, ms: Date.now() - fbT0, cache: 0, fallback: 1, failStage: fail.failStage, failMsg: fail.failMsg };
           res.writeHead(200, { 'Content-Type': fmt ? 'image/' + fmt : 'application/octet-stream', 'Content-Length': buf.length, 'Cache-Control': 'private, max-age=3600' });
           return res.end(buf);
         } catch (e) {
