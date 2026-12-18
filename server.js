@@ -886,6 +886,11 @@ function coverFieldsOf(result) {
     coverFilename: xhsCoverFileName(result && result.text),
   };
 }
+function imageFilenamesOf(result) {
+  const g = buildGroups((result && result.media) || []);
+  const base = xhsCoverFileName(result && result.text);
+  return { imageFilenames: g.images.map((u, i) => base + '_' + (i + 1)) };
+}
 function pageComplete(pg) {
   if (!pg) return false;
   const imgs = Array.isArray(pg.images) ? pg.images : [];
@@ -1347,7 +1352,7 @@ const PRIVACY_HTML = `<!DOCTYPE html>
 </div></div></body></html>`;
 
 // v4122: /healthz 状态接口（build/platformHealth/lastTraces/counts，不含卡密/链接）
-const BUILD = 'v4124';
+const BUILD = 'v4125';
 const traceRing = [];
 const platformHealth = {};
 const healthCounts = { activateOk: 0, activateFail: 0, checkOk: 0, checkFail: 0, parseOk: 0, parseFail: 0 };
@@ -1649,7 +1654,7 @@ const server = http.createServer(async (req, res) => {
         // v4.2 分组返回：指令销售版可直接取 groups，省掉本地分类循环（逻辑藏服务器）
         const groups42 = buildGroups(result.media);
         const cover42 = coverFieldsOf(result); // v4124 纯附加封面字段
-        const resp = { ok: 'true', platform: 'xiaohongshu', media: result.media, groups: groups42, text: result.text, stats: result.stats, meta: result.meta || null, comments: result.comments || [], cached: !!result.cached, liveSoundPending: liveSoundPendingOf(result), liveSoundPendingText: liveSoundPendingOf(result) ? 'true' : 'false', ...cover42 };
+        const resp = { ok: 'true', platform: 'xiaohongshu', media: result.media, groups: groups42, text: result.text, stats: result.stats, meta: result.meta || null, comments: result.comments || [], cached: !!result.cached, liveSoundPending: liveSoundPendingOf(result), liveSoundPendingText: liveSoundPendingOf(result) ? 'true' : 'false', ...cover42, ...imageFilenamesOf(result) };
         if (body.__card) {
           body.__card.useCount++;
           body.__card.lastUsedAt = new Date().toISOString();
@@ -1736,7 +1741,7 @@ const server = http.createServer(async (req, res) => {
         const noteId = result.noteId || nid0 || null;
         if (upgraded && noteId) cacheSet(noteId, result).catch(() => {});
         for (const m of result.media) if (m && typeof m.url === 'string' && m.url.startsWith('http://')) m.url = 'https://' + m.url.slice(7);
-        const resp = { ok: 'true', platform: 'xiaohongshu', media: result.media, groups: buildGroups(result.media), text: result.text, stats: result.stats, meta: result.meta || null, comments: result.comments || [], cached: !!result.cached, liveSoundPending: result.liveSoundPending, liveSoundPendingText: result.liveSoundPending ? 'true' : 'false', soundUpgraded: upgraded, ...coverFieldsOf(result) }; // v4124 纯附加封面字段，与 parse 同形
+        const resp = { ok: 'true', platform: 'xiaohongshu', media: result.media, groups: buildGroups(result.media), text: result.text, stats: result.stats, meta: result.meta || null, comments: result.comments || [], cached: !!result.cached, liveSoundPending: result.liveSoundPending, liveSoundPendingText: result.liveSoundPending ? 'true' : 'false', soundUpgraded: upgraded, ...coverFieldsOf(result), ...imageFilenamesOf(result) }; // v4124 纯附加封面字段，与 parse 同形
         if (body.__card) { saveData(data); resp.daysLeft = daysLeftOf(body.__card); resp.expiresAt = body.__card.expiresAt; }
         recordParse({ ok: true, card: body.__card || null, cardKey: body.__card ? body.__card.key : '', tikhubCalls: ctx.calls.length, cost: callCost(ctx.calls), cached: !ctx.calls.length, saved: !ctx.calls.length ? COST_IMAGE_CALL : 0, ms: Date.now() - t0, noteId, title: result.text ? result.text.title : '', url });
         saveData(data);
