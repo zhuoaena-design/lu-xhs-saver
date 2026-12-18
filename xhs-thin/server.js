@@ -1372,7 +1372,7 @@ const PRIVACY_HTML = `<!DOCTYPE html>
 </div></div></body></html>`;
 
 // v4122: /healthz 状态接口（build/platformHealth/lastTraces/counts，不含卡密/链接）
-const BUILD = 'v4126-thin1';
+const BUILD = 'v4126-thin2';
 const traceRing = [];
 const platformHealth = {};
 const healthCounts = { activateOk: 0, activateFail: 0, checkOk: 0, checkFail: 0, parseOk: 0, parseFail: 0 };
@@ -1513,6 +1513,12 @@ const hasWork = plan.albumItems.length || plan.videoUrl || plan.livePairs.length
 || plan.noteText || plan.copyText || plan.fileItems.length || plan.feedbackUrl;
 plan.hasWorkText = hasWork ? 'true' : 'false';
 if (!hasWork) plan.doneText = plan.emptyText;
+// v4126-thin2 真机修复（2026-12-19）：计划里空字符串字段在快捷指令里
+// 「有任何值」判断为真（空文本也算有值），保存图片会误入视频分支报
+// 「未指定 URL」。空字段直接不下发，指令取不到值就跳过对应分支。
+for (const k of ['videoUrl','noteText','copyText','fileText','feedbackText','feedbackUrl']) {
+if (!plan[k]) delete plan[k];
+}
 return plan;
 }
 
