@@ -92,6 +92,30 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { spawn, execFileSync } = require('child_process');
+// v4126-thin3（2026-12-19 Jn 定：服务器转 PNG、大图保持原图）：小图计划地址改写为
+// 本站签名代理 /api/img-png，代理端 ffmpeg 转 PNG 下发；大图（>600 万像素）保持
+// 图床原地址直存。ffmpeg 二进制启动时实测候选（FFMPEG_PATH → @ffmpeg-installer →
+// 系统 PATH），一个都跑不起来时 FFMPEG_BIN=''，代理降级下发原字节，保存不失败。
+let FFMPEG_BIN = '';
+(function resolveFfmpeg() {
+  let installerPath = '';
+  try { installerPath = require('@ffmpeg-installer/ffmpeg').path || ''; } catch { installerPath = ''; }
+  if (installerPath) { try { if (fs.existsSync(installerPath)) fs.chmodSync(installerPath, 0o755); } catch {} }
+  const candidates = [];
+  if (process.env.FFMPEG_PATH) candidates.push(['FFMPEG_PATH', process.env.FFMPEG_PATH]);
+  if (installerPath) candidates.push(['@ffmpeg-installer', installerPath]);
+  candidates.push(['system PATH', 'ffmpeg']);
+  for (const [label, bin] of candidates) {
+    try {
+      execFileSync(bin, ['-version'], { timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'] });
+      FFMPEG_BIN = bin;
+      console.log('[ffmpeg] resolved via ' + label);
+      return;
+    } catch {}
+  }
+  console.log('[ffmpeg] NO usable ffmpeg — img-png falls back to original bytes');
+})();
 
 const PORT = process.env.PORT || 10000;
 const TIKHUB_KEY = process.env.TIKHUB_KEY || '';
@@ -1372,7 +1396,7 @@ const PRIVACY_HTML = `<!DOCTYPE html>
 </div></div></body></html>`;
 
 // v4122: /healthz 状态接口（build/platformHealth/lastTraces/counts，不含卡密/链接）
-const BUILD = 'v4126-thin2';
+const BUILD = 'v4126-thin3';
 const traceRing = [];
 const platformHealth = {};
 const healthCounts = { activateOk: 0, activateFail: 0, checkOk: 0, checkFail: 0, parseOk: 0, parseFail: 0 };
@@ -1432,12 +1456,118 @@ if (url) lines.push('', '原文链接：' + url);
 lines.push('', '#小红书 #LU红书助手', '— LU红书助手 @Yelan516_');
 return lines.join('\n');
 }
-function slimPlanOf(result, url, mode) {
+
+// ---------- v4126-thin3 服务器转 PNG（小图转、大图保持原图） ----------
+// 阈值：像素数 w*h <= 600 万转 PNG；>600 万保持原图直存（真机样本 1080x9720
+// 3.3MB JPEG 转 PNG 会变几十 MB，Jn 定大图保持原图）。w/h 缺失的图（评论图）
+// 也走代理，代理端按字节判断：>2MB 原字节下发，<=2MB 转。实况配对静图不转、
+// 视频不转。PNG/GIF 原文件代理端原字节下发；JPEG/WebP/HEIC/AVIF 转 PNG
+// （像素不变、文件变大，不声称提高画质，与 LU 同口径）。
+const IMG_PNG_MAX_PIXELS = 6000000;
+const IMG_PNG_MAX_BYTES_UNKNOWN = 2 * 1024 * 1024;
+const IMG_PNG_DOWNLOAD_CAP = 30 * 1024 * 1024;
+function imgMagicFormat(buf) {
+  if (!buf || buf.length < 12) return '';
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'jpeg';
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'png';
+  if (buf.toString('latin1', 0, 4) === 'RIFF' && buf.toString('latin1', 8, 12) === 'WEBP') return 'webp';
+  if (buf.toString('latin1', 0, 6) === 'GIF87a' || buf.toString('latin1', 0, 6) === 'GIF89a') return 'gif';
+  const brand = buf.toString('latin1', 4, 12);
+  if (/^ftyp(heic|heix|hevc|heim|heis|hevm|hevs|mif1|mif2|msf1)/.test(brand)) return 'heic';
+  if (/^ftyp(avif|avis)/.test(brand)) return 'avif';
+  return '';
+}
+let lastImgPng = null;
+let imgPngChain = Promise.resolve();
+const imgPngInflight = new Map();
+function transcodeImageToPngFile(buf, fmt) {
+  if (!FFMPEG_BIN || !buf || !buf.length) return Promise.resolve(null);
+  const key = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 32);
+  const flying = imgPngInflight.get(key);
+  if (flying) return flying;
+  const dst = '/tmp/lu-xhs-png-' + key + '.png';
+  const job = imgPngChain.then(async () => {
+    const t0 = Date.now();
+    try { const st = fs.statSync(dst); if (st.size > 512 && Date.now() - st.mtimeMs < 6 * 3600 * 1000) { lastImgPng = { at: new Date().toISOString(), fmt: fmt || '', inBytes: buf.length, outBytes: st.size, ms: Date.now() - t0, cache: 1 }; return { file: dst, size: st.size }; } } catch {}
+    const src = '/tmp/lu-xhs-png-in-' + key + '-' + process.pid;
+    const tmpOut = dst + '.tmp' + process.pid;
+    try {
+      fs.writeFileSync(src, buf);
+      await new Promise((resolve, reject) => {
+        let ff;
+        try { ff = spawn(FFMPEG_BIN, ['-v', 'error', '-y', '-threads', '1', '-i', src, '-frames:v', '1', '-compression_level', '1', '-pred', 'up', '-pix_fmt', 'rgb24', '-f', 'image2', '-vcodec', 'png', tmpOut]); }
+        catch (e) { return reject(e); }
+        const to = setTimeout(() => { try { ff.kill('SIGKILL'); } catch {} reject(new Error('png timeout')); }, 60000);
+        ff.stderr.on('data', () => {});
+        ff.on('error', e => { clearTimeout(to); reject(e); });
+        ff.on('close', code => { clearTimeout(to); code === 0 ? resolve() : reject(new Error('png exit ' + code)); });
+      });
+      const fd = fs.openSync(tmpOut, 'r'); const head = Buffer.alloc(12); fs.readSync(fd, head, 0, 12, 0); fs.closeSync(fd);
+      if (imgMagicFormat(head) !== 'png') throw new Error('png magic mismatch');
+      fs.renameSync(tmpOut, dst);
+      const st = fs.statSync(dst);
+      lastImgPng = { at: new Date().toISOString(), fmt: fmt || '', inBytes: buf.length, outBytes: st.size, ms: Date.now() - t0, cache: 0 };
+      return { file: dst, size: st.size };
+    } catch (e) {
+      try { fs.unlinkSync(tmpOut); } catch {}
+      console.log('[img-png] transcode FAIL fmt=' + fmt + ' ' + String((e && e.message) || e).slice(0, 80));
+      return null;
+    } finally { try { fs.unlinkSync(src); } catch {} }
+  });
+  imgPngChain = job.catch(() => {});
+  imgPngInflight.set(key, job);
+  job.then(() => imgPngInflight.delete(key), () => imgPngInflight.delete(key));
+  return job;
+}
+// 上游白名单：只允许小红书图床（原图 ci.xiaohongshu.com、评论图/封面 *.xhscdn.com）。
+// XHS_IMG_PNG_ALLOW_LOCAL=1 仅供本地测试放行 localhost，正式部署不要设。
+function imgPngHostAllowed(urlStr) {
+  let u;
+  try { u = new URL(urlStr); } catch { return false; }
+  const host = u.hostname.toLowerCase();
+  if (process.env.XHS_IMG_PNG_ALLOW_LOCAL === '1' && (host === 'localhost' || host === '127.0.0.1')) return u.protocol === 'http:' || u.protocol === 'https:';
+  if (u.protocol !== 'https:') return false;
+  return host === 'ci.xiaohongshu.com' || host.endsWith('.xhscdn.com') || host.endsWith('.xiaohongshu.com');
+}
+// 签名 token：绑定上游 url + 字节判断标记 + 1 小时过期，密钥复用 updateTokenSecret
+// （环境变量或 data 持久化密钥，不新增环境变量要求）。
+function signImgPngToken(url, byteJudge) {
+  if (!updateTokenSecret()) { try { normalizeData(); } catch {} }
+  const payload = Buffer.from(JSON.stringify({ u: url, b: byteJudge ? 1 : 0, exp: Math.floor(Date.now() / 1000) + 3600 }), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', updateTokenSecret()).update('imgpng:' + payload).digest('base64url');
+  return payload + '.' + sig;
+}
+function verifyImgPngToken(token) {
+  try {
+    const parts = String(token || '').split('.');
+    if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+    if (!updateTokenSecret()) { try { normalizeData(); } catch {} }
+    const expect = crypto.createHmac('sha256', updateTokenSecret()).update('imgpng:' + parts[0]).digest('base64url');
+    const a = Buffer.from(expect), b = Buffer.from(parts[1]);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+    const p = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8'));
+    if (!p || typeof p.u !== 'string' || typeof p.exp !== 'number' || p.exp <= Math.floor(Date.now() / 1000)) return null;
+    return p;
+  } catch { return null; }
+}
+// 计划层改写：小图（或尺寸未知）改本站签名代理，大图/非白名单/无 origin 保持原地址。
+function imgPngPlanUrl(origin, url, w, h) {
+  if (!origin || !url || !imgPngHostAllowed(url)) return url;
+  const px = (Number(w) > 0 && Number(h) > 0) ? Number(w) * Number(h) : 0;
+  if (px > IMG_PNG_MAX_PIXELS) return url;
+  return origin + '/api/img-png?t=' + signImgPngToken(url, !px);
+}
+function slimPlanOf(result, url, mode, origin) {
 const g = buildGroups((result && result.media) || []);
 const cover = coverFieldsOf(result);
 const names = imageFilenamesOf(result).imageFilenames;
 const base = cover.coverFilename || xhsCoverFileName(result && result.text);
-const imageItems = g.images.map((u, i) => ({ url: u, name: names[i] || (base + '_' + (i + 1))}));
+const mediaImages = ((result && result.media) || []).filter((m) => m && m.type === 'image' && typeof m.url === 'string');
+const imageItems = g.images.map((u, i) => {
+const m = (mediaImages[i] && mediaImages[i].url === u) ? mediaImages[i] : (mediaImages.find((x) => x.url === u) || {});
+// 实况配对静图不转（保持配对原样）；其余小图走服务器转 PNG 代理
+return { url: m.live ? u : imgPngPlanUrl(origin, u, m.w, m.h), name: names[i] || (base + '_' + (i + 1))};
+});
 const videoUrl = g.videoOrigin || g.video || '';
 const viaApp =!!g.videoOrigin;
 const livePairs = (g.live || []).filter((x) => x && x.image && x.video)
@@ -1445,7 +1575,7 @@ const livePairs = (g.live || []).filter((x) => x && x.image && x.video)
 const comments = Array.isArray(result && result.comments)? result.comments: [];
 const commentImageItems = [];
 comments.forEach((c) => (c.images || []).forEach((u) => {
-commentImageItems.push({ url: u, name: base + '_评论图' + (commentImageItems.length + 1)});
+commentImageItems.push({ url: imgPngPlanUrl(origin, u, 0, 0), name: base + '_评论图' + (commentImageItems.length + 1)});
 }));
 const commentLines = comments.map((c, i) =>
 (i + 1) + '. ' + (c.author || '网友') + (c.ip? '（' + c.ip + '）': '') + '：' + (c.content || '[图片]')
@@ -1481,7 +1611,7 @@ plan.doneText = '✅ 图片已保存：' + imageItems.length + '张';
 if (!imageItems.length) plan.emptyText = '这篇没有图片';
 } else if (mode === 'cover') {
 plan.mode = 'images';
-plan.albumItems = cover.coverUrl? [{ url: cover.coverUrl, name: cover.coverFilename || base}]: [];
+plan.albumItems = cover.coverUrl? [{ url: imgPngPlanUrl(origin, cover.coverUrl, cover.coverW, cover.coverH), name: cover.coverFilename || base}]: [];
 plan.doneText = '✅ 封面已保存';
 if (!plan.albumItems.length) plan.emptyText = '这篇没有封面';
 } else if (mode === 'video') {
@@ -1541,7 +1671,48 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     if (req.method === 'GET' && u.pathname === '/healthz') {
-      return json(res, 200, { ok: true, build: BUILD, service: 'lu-xhs-thin', lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), counts: healthCounts });
+      return json(res, 200, { ok: true, build: BUILD, service: 'lu-xhs-thin', ffmpeg: !!FFMPEG_BIN, lastImgPng, lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), counts: healthCounts });
+    }
+
+    // v4126-thin3 图片转 PNG 代理：验签 + 图床白名单 + 30MB 上限 + 串行转码 +
+    // 成品磁盘缓存 6h 流式下发；PNG/GIF 原样、尺寸未知且 >2MB 原样、转码失败
+    // 或无 ffmpeg 降级原字节，保存不失败。
+    if (req.method === 'GET' && u.pathname === '/api/img-png') {
+      const p = verifyImgPngToken(u.searchParams.get('t'));
+      if (!p || !imgPngHostAllowed(p.u)) { res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('forbidden'); }
+      const t0 = Date.now();
+      let buf;
+      try {
+        const r = await fetch(p.u, { headers: { 'User-Agent': UA, 'Accept': 'image/*' } });
+        if (!r.ok || !r.body) throw new Error('upstream HTTP ' + r.status);
+        if (r.url && r.url !== p.u && !imgPngHostAllowed(r.url)) throw new Error('redirect host not allowed');
+        const chunks = [];
+        let size = 0;
+        for await (const chunk of r.body) {
+          size += chunk.length;
+          if (size > IMG_PNG_DOWNLOAD_CAP) throw new Error('image too large');
+          chunks.push(chunk);
+        }
+        buf = Buffer.concat(chunks);
+      } catch (e) {
+        console.log('[img-png] fetch FAIL ' + String((e && e.message) || e).slice(0, 80));
+        res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
+        return res.end('image fetch failed');
+      }
+      const fmt = imgMagicFormat(buf);
+      const serveOriginal = () => {
+        lastImgPng = { at: new Date().toISOString(), fmt: fmt || '', inBytes: buf.length, outBytes: buf.length, ms: Date.now() - t0, cache: 0 };
+        res.writeHead(200, { 'Content-Type': fmt ? 'image/' + (fmt === 'jpeg' ? 'jpeg' : fmt) : 'application/octet-stream', 'Content-Length': buf.length, 'Cache-Control': 'private, max-age=3600' });
+        return res.end(buf);
+      };
+      if (fmt === 'png' || fmt === 'gif' || !fmt) return serveOriginal();
+      if (p.b && buf.length > IMG_PNG_MAX_BYTES_UNKNOWN) return serveOriginal();
+      const out = await transcodeImageToPngFile(buf, fmt);
+      if (!out) return serveOriginal();
+      res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': out.size, 'Cache-Control': 'private, max-age=3600' });
+      const rs = fs.createReadStream(out.file);
+      rs.on('error', () => { try { res.end(); } catch {} });
+      return rs.pipe(res);
     }
     if (req.method === 'GET' && u.pathname === '/privacy') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -2035,7 +2206,7 @@ recordParse({ ok: true, card, cardKey: card? card.key: '', tikhubCalls: ctx.call
 saveData(data);
 }
 traceRecord('xiaohongshu', 'parse', true, 'slim-plan mode=' + mode);
-return json(res, 200, slimPlanOf(result, entry.url, mode));
+return json(res, 200, slimPlanOf(result, entry.url, mode, requestOrigin(req)));
 }
 
  // ---------- 管理后台（ADMIN_KEY 守卫） ----------
@@ -2162,4 +2333,4 @@ if (require.main === module) {
   initData().finally(() => server.listen(PORT, () => console.log('LU小红书保存助手 listening on ' + PORT + ', tikhub=' + (TIKHUB_KEY ? 'on' : 'off') + ', store=' + (USE_REDIS && redisReady ? 'redis' : 'file') + ', freeTest=' + FREE_TEST)));
 }
 
-module.exports = { parseViaPage, parseViaTikhub, parseNote, resolveShortLink, mergeResults, toOriginalImage, extractLink, liveSoundPendingOf, buildGroups, coverFieldsOf, xhsCoverFileName, slimPlanOf, SLIM_MENU, server, cacheGet, cacheSet, initData };
+module.exports = { imgMagicFormat, signImgPngToken, verifyImgPngToken, imgPngHostAllowed, parseViaPage, parseViaTikhub, parseNote, resolveShortLink, mergeResults, toOriginalImage, extractLink, liveSoundPendingOf, buildGroups, coverFieldsOf, xhsCoverFileName, slimPlanOf, SLIM_MENU, server, cacheGet, cacheSet, initData };
