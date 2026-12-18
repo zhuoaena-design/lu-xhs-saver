@@ -93,7 +93,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { spawn, execFileSync } = require('child_process');
-// v4126-thin3（2026-12-19 Jn 定：服务器转 PNG、大图保持原图）：小图计划地址改写为
+// v4126-thin4（2026-12-19 Jn 定：服务器转 PNG、大图保持原图）：小图计划地址改写为
 // 本站签名代理 /api/img-png，代理端 ffmpeg 转 PNG 下发；大图（>600 万像素）保持
 // 图床原地址直存。ffmpeg 二进制启动时实测候选（FFMPEG_PATH → @ffmpeg-installer →
 // 系统 PATH），一个都跑不起来时 FFMPEG_BIN=''，代理降级下发原字节，保存不失败。
@@ -1396,7 +1396,7 @@ const PRIVACY_HTML = `<!DOCTYPE html>
 </div></div></body></html>`;
 
 // v4122: /healthz 状态接口（build/platformHealth/lastTraces/counts，不含卡密/链接）
-const BUILD = 'v4126-thin3';
+const BUILD = 'v4126-thin5';
 const traceRing = [];
 const platformHealth = {};
 const healthCounts = { activateOk: 0, activateFail: 0, checkOk: 0, checkFail: 0, parseOk: 0, parseFail: 0 };
@@ -1419,18 +1419,20 @@ function traceRecord(platform, stage, ok, detail) {
 // 不重复解析、不新增付费调用（仅「实况照片」模式按原规则按需升级原声，与旧指令一致）。
 // 菜单/文件名/备忘录排版/署名/提示文案全部服务器下发，瘦版指令只做本地执行。
 const SLIM_MENU = [
-['🌸 一键全存', 'all'],
-['💾 存到文件', 'files'],
-['📸 保存图片', 'images'],
-['🎬 保存视频', 'video'],
-['🖼 保存封面', 'cover'],
-['🎧 提取音频', 'audio'],
-['📋 复制文案', 'copy'],
-['📥 备份到备忘录', 'memo'],
-['💬 热门评论', 'comments'],
-['◎ 实况照片', 'live'],
-['📮 反馈', 'feedback'],
+['🌸 一键全存 · 全部保存', 'all'],
+['💾 存到文件 · 文件归档', 'files'],
+['📸 保存图片 · 原图超清', 'images'],
+['🎬 保存视频 · 原画画质', 'video'],
+['🖼️ 保存封面 · 原图超清', 'cover'],
+['🎧 提取音频 · 原声提取', 'audio'],
+['📋 复制文案 · 标题正文', 'copy'],
+['◎ 实况照片 · 动态 Live 图', 'live'],
+['🧩 缩略图拼图', 'collage'],
+['📥 备份到备忘录 · 全部保存', 'memo'],
+['💬 热门评论 · 点赞最高', 'comments'],
+['💌 反馈给卖家', 'feedback'],
 ];
+const SLIM_MENU_PROMPT = '📕 LU小红书保存助手为你：';
 const slimPlans = new Map(); // token -> {result, url, text, cardKey, at}
 function slimCleanTitle(text) {
 return String((text && (text.title || String(text.body || '').split(/\r?\n/)[0] || text.author)) || '')
@@ -1457,7 +1459,7 @@ lines.push('', '#小红书 #LU红书助手', '— LU红书助手 @Yelan516_');
 return lines.join('\n');
 }
 
-// ---------- v4126-thin3 服务器转 PNG（小图转、大图保持原图） ----------
+// ---------- v4126-thin4 服务器转 PNG（小图转、大图保持原图） ----------
 // 阈值：像素数 w*h <= 600 万转 PNG；>600 万保持原图直存（真机样本 1080x9720
 // 3.3MB JPEG 转 PNG 会变几十 MB，Jn 定大图保持原图）。w/h 缺失的图（评论图）
 // 也走代理，代理端按字节判断：>2MB 原字节下发，<=2MB 转。实况配对静图不转、
@@ -1557,6 +1559,176 @@ function imgPngPlanUrl(origin, url, w, h) {
   if (px > IMG_PNG_MAX_PIXELS) return url;
   return origin + '/api/img-png?t=' + signImgPngToken(url, !px);
 }
+// ---------- v4126-thin5 缩略图拼图（Jn 2026-12-19：和 LU 那边一样） ----------
+// 图文笔记图片拼格、视频笔记抽帧拼格，服务器 ffmpeg 生成 PNG，指令只存
+// albumItems 一项不用改。格 360x360 正方形裁切；2 张 2x1、3-4 张 2x2、
+// 5-6 张 3x2、7-9 张 3x3，不足格黑底补齐（不重复图片冒充内容）；单图不拼，
+// 计划层直接走 thin3 转 PNG 规则。视频 ffmpeg 直接读 https 流抽帧不整文件
+// 下载，失败降级封面；无 ffmpeg 降级第一张/封面原图，保存不失败。成品磁盘
+// 缓存 6h + 与转 PNG 共用串行队列 + 同内容合并，模式同 img-png。
+let lastCollage = null;
+const collageInflight = new Map();
+function ffmpegQueue(fn) {
+  const job = imgPngChain.then(fn);
+  imgPngChain = job.catch(() => {});
+  return job;
+}
+function signCollageToken(payloadObj) {
+  if (!updateTokenSecret()) { try { normalizeData(); } catch {} }
+  const payload = Buffer.from(JSON.stringify(Object.assign({}, payloadObj, { exp: Math.floor(Date.now() / 1000) + 3600 })), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', updateTokenSecret()).update('collage:' + payload).digest('base64url');
+  return payload + '.' + sig;
+}
+function verifyCollageToken(token) {
+  try {
+    const parts = String(token || '').split('.');
+    if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+    if (!updateTokenSecret()) { try { normalizeData(); } catch {} }
+    const expect = crypto.createHmac('sha256', updateTokenSecret()).update('collage:' + parts[0]).digest('base64url');
+    const a = Buffer.from(expect), b = Buffer.from(parts[1]);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+    const p = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8'));
+    if (!p || typeof p.exp !== 'number' || p.exp <= Math.floor(Date.now() / 1000)) return null;
+    if (p.k === 'img') {
+      if (!Array.isArray(p.imgs) || !p.imgs.length || p.imgs.length > 9) return null;
+      if (!p.imgs.every((x) => typeof x === 'string' && imgPngHostAllowed(x))) return null;
+    } else if (p.k === 'vid') {
+      if (typeof p.v !== 'string' || !imgPngHostAllowed(p.v)) return null;
+      if (p.cover != null && (typeof p.cover !== 'string' || !imgPngHostAllowed(p.cover))) p.cover = null;
+    } else return null;
+    return p;
+  } catch { return null; }
+}
+function collageGrid(n) {
+  if (n <= 2) return { cols: 2, rows: 1 };
+  if (n <= 4) return { cols: 2, rows: 2 };
+  if (n <= 6) return { cols: 3, rows: 2 };
+  return { cols: 3, rows: 3 };
+}
+async function fetchCapped(url, cap) {
+  const r = await fetch(url, { headers: { 'User-Agent': UA, 'Accept': '*/*' } });
+  if (!r.ok || !r.body) throw new Error('upstream HTTP ' + r.status);
+  if (r.url && r.url !== url && !imgPngHostAllowed(r.url)) throw new Error('redirect host not allowed');
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of r.body) {
+    size += chunk.length;
+    if (size > cap) throw new Error('too large');
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+function runFfmpeg(args, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let ff;
+    try { ff = spawn(FFMPEG_BIN, args); } catch (e) { return reject(e); }
+    let err = '';
+    const to = setTimeout(() => { try { ff.kill('SIGKILL'); } catch {} reject(new Error('ffmpeg timeout')); }, timeoutMs);
+    ff.stderr.on('data', (d) => { if (err.length < 65536) err += d; });
+    ff.on('error', (e) => { clearTimeout(to); reject(e); });
+    ff.on('close', (code) => { clearTimeout(to); code === 0 ? resolve(err) : reject(new Error('ffmpeg exit ' + code)); });
+  });
+}
+// 视频时长：无 ffprobe，用 ffmpeg -i 的 stderr Duration 行；拿不到返回 0
+async function probeDurationSec(url) {
+  try {
+    const err = await new Promise((resolve) => {
+      let ff;
+      try { ff = spawn(FFMPEG_BIN, ['-v', 'info', '-i', url]); } catch { return resolve(''); }
+      let out = '';
+      const to = setTimeout(() => { try { ff.kill('SIGKILL'); } catch {} resolve(out); }, 20000);
+      ff.stderr.on('data', (d) => { if (out.length < 65536) out += d; });
+      ff.on('error', () => { clearTimeout(to); resolve(out); });
+      ff.on('close', () => { clearTimeout(to); resolve(out); });
+    });
+    const m = /Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/.exec(err);
+    if (!m) return 0;
+    return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]);
+  } catch { return 0; }
+}
+async function buildCollageFile(p, dst) {
+  const tmpOut = dst + '.tmp' + process.pid;
+  const tmpIns = [];
+  try {
+    let tiles = 9, inBytes = 0;
+    if (p.k === 'img') {
+      const bufs = [];
+      for (const u of p.imgs) {
+        const buf = await fetchCapped(u, IMG_PNG_DOWNLOAD_CAP);
+        inBytes += buf.length;
+        bufs.push(buf);
+      }
+      const { cols, rows } = collageGrid(bufs.length);
+      tiles = bufs.length;
+      const args = ['-v', 'error', '-y', '-threads', '1'];
+      bufs.forEach((buf, i) => {
+        const f = '/tmp/lu-xhs-collage-in-' + process.pid + '-' + i;
+        fs.writeFileSync(f, buf);
+        tmpIns.push(f);
+        args.push('-i', f);
+      });
+      const pads = cols * rows - bufs.length;
+      for (let i = 0; i < pads; i++) args.push('-f', 'lavfi', '-i', 'color=c=black:size=360x360');
+      const filters = [];
+      for (let i = 0; i < cols * rows; i++) {
+        filters.push(i < bufs.length
+          ? '[' + i + ':v]scale=360:360:force_original_aspect_ratio=increase,crop=360:360,setsar=1[t' + i + ']'
+          : '[' + i + ':v]setsar=1[t' + i + ']');
+      }
+      const layout = [];
+      for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) layout.push((c * 360) + '_' + (r * 360));
+      filters.push(Array.from({ length: cols * rows }, (_, i) => '[t' + i + ']').join('')
+        + 'xstack=inputs=' + (cols * rows) + ':layout=' + layout.join('|') + '[out]');
+      args.push('-filter_complex', filters.join(';'), '-map', '[out]', '-frames:v', '1',
+        '-compression_level', '1', '-pred', 'up', '-pix_fmt', 'rgb24', '-f', 'image2', '-vcodec', 'png', tmpOut);
+      await runFfmpeg(args, 90000);
+    } else {
+      const dur = await probeDurationSec(p.v);
+      const fps = dur > 0 ? (9 / dur) : 0.5; // 时长未知按每 2 秒一帧兜底
+      await runFfmpeg(['-v', 'error', '-y', '-threads', '2', '-i', p.v,
+        '-vf', 'fps=' + fps.toFixed(6) + ',scale=360:360:force_original_aspect_ratio=increase,crop=360:360,setsar=1,tile=3x3',
+        '-frames:v', '1', '-compression_level', '1', '-pred', 'up', '-pix_fmt', 'rgb24',
+        '-f', 'image2', '-vcodec', 'png', tmpOut], 120000);
+    }
+    const fd = fs.openSync(tmpOut, 'r'); const head = Buffer.alloc(12); fs.readSync(fd, head, 0, 12, 0); fs.closeSync(fd);
+    if (imgMagicFormat(head) !== 'png') throw new Error('collage magic mismatch');
+    fs.renameSync(tmpOut, dst);
+    const st = fs.statSync(dst);
+    return { file: dst, size: st.size, tiles, inBytes };
+  } catch (e) {
+    try { fs.unlinkSync(tmpOut); } catch {}
+    console.log('[collage] build FAIL kind=' + p.k + ' ' + String((e && e.message) || e).slice(0, 80));
+    return null;
+  } finally {
+    tmpIns.forEach((f) => { try { fs.unlinkSync(f); } catch {} });
+  }
+}
+function collageFile(p) {
+  if (!FFMPEG_BIN) return Promise.resolve(null);
+  const key = crypto.createHash('sha256')
+    .update(JSON.stringify(p.k === 'img' ? { k: p.k, imgs: p.imgs } : { k: p.k, v: p.v }))
+    .digest('hex').slice(0, 32);
+  const flying = collageInflight.get(key);
+  if (flying) return flying;
+  const dst = '/tmp/lu-xhs-collage-' + key + '.png';
+  const job = ffmpegQueue(async () => {
+    const t0 = Date.now();
+    try {
+      const st = fs.statSync(dst);
+      if (st.size > 512 && Date.now() - st.mtimeMs < 6 * 3600 * 1000) {
+        lastCollage = { at: new Date().toISOString(), kind: p.k, tiles: p.k === 'img' ? p.imgs.length : 9, inBytes: 0, outBytes: st.size, ms: Date.now() - t0, cache: 1 };
+        return { file: dst, size: st.size };
+      }
+    } catch {}
+    const out = await buildCollageFile(p, dst);
+    if (out) lastCollage = { at: new Date().toISOString(), kind: p.k, tiles: out.tiles, inBytes: out.inBytes, outBytes: out.size, ms: Date.now() - t0, cache: 0 };
+    return out;
+  });
+  collageInflight.set(key, job);
+  job.then(() => collageInflight.delete(key), () => collageInflight.delete(key));
+  return job;
+}
+
 function slimPlanOf(result, url, mode, origin) {
 const g = buildGroups((result && result.media) || []);
 const cover = coverFieldsOf(result);
@@ -1635,6 +1807,22 @@ plan.doneText = '✅ 热门评论已备份' + (commentImageItems.length? '，评
 plan.livePairs = livePairs;
 plan.doneText = '✅ 实况照片已保存：' + livePairs.length + '张';
 if (!livePairs.length) plan.emptyText = '这篇没有实况照片';
+ } else if (mode === 'collage') {
+plan.mode = 'images';
+const collageVideo = (g.video || g.videoOrigin || '').replace(/^http:\/\/([^/]+\.)?(xhscdn|xiaohongshu)\.com/i, 'https://$1$2.com');
+const collageImgs = [...new Set(g.images.filter((u) => typeof u === 'string' && u))].slice(0, 9);
+if (collageVideo && origin && imgPngHostAllowed(collageVideo)) {
+plan.albumItems = [{ url: origin + '/api/collage?t=' + signCollageToken({ k: 'vid', v: collageVideo, cover: cover.coverUrl || null }), name: base }];
+} else if (collageImgs.length === 1) {
+const m0 = mediaImages.find((x) => x.url === collageImgs[0]) || {};
+plan.albumItems = [{ url: imgPngPlanUrl(origin, collageImgs[0], m0.w, m0.h), name: base }];
+} else if (collageImgs.length > 1 && origin && collageImgs.every((u) => imgPngHostAllowed(u))) {
+plan.albumItems = [{ url: origin + '/api/collage?t=' + signCollageToken({ k: 'img', imgs: collageImgs }), name: base }];
+} else if (collageImgs.length) {
+plan.albumItems = [{ url: collageImgs[0], name: base }];
+}
+plan.doneText = '✅ 缩略图拼图已保存';
+if (!plan.albumItems.length) { plan.emptyText = '这篇没有可拼图的内容，换一条链接试试'; plan.errorText = plan.emptyText; }
 } else if (mode === 'feedback') {
 plan.feedbackText = 'Yelan516_'; plan.feedbackUrl = 'https://vlink.cc/yelan';
 plan.doneText = '微信已复制，正在打开联系页';
@@ -1671,10 +1859,10 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     if (req.method === 'GET' && u.pathname === '/healthz') {
-      return json(res, 200, { ok: true, build: BUILD, service: 'lu-xhs-thin', ffmpeg: !!FFMPEG_BIN, lastImgPng, lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), counts: healthCounts });
+      return json(res, 200, { ok: true, build: BUILD, service: 'lu-xhs-thin', ffmpeg: !!FFMPEG_BIN, lastImgPng, lastCollage, lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), counts: healthCounts });
     }
 
-    // v4126-thin3 图片转 PNG 代理：验签 + 图床白名单 + 30MB 上限 + 串行转码 +
+    // v4126-thin4 图片转 PNG 代理：验签 + 图床白名单 + 30MB 上限 + 串行转码 +
     // 成品磁盘缓存 6h 流式下发；PNG/GIF 原样、尺寸未知且 >2MB 原样、转码失败
     // 或无 ffmpeg 降级原字节，保存不失败。
     if (req.method === 'GET' && u.pathname === '/api/img-png') {
@@ -1713,6 +1901,34 @@ const server = http.createServer(async (req, res) => {
       const rs = fs.createReadStream(out.file);
       rs.on('error', () => { try { res.end(); } catch {} });
       return rs.pipe(res);
+    }
+
+    // v4126-thin5 缩略图拼图：验签 + 白名单 + 串行生成 + 成品缓存 6h 流式
+    // 下发；生成失败/无 ffmpeg 降级第一张或封面原图，保存不失败。
+    if (req.method === 'GET' && u.pathname === '/api/collage') {
+      const p = verifyCollageToken(u.searchParams.get('t'));
+      if (!p) { res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('forbidden'); }
+      const out = await collageFile(p);
+      if (out) {
+        res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': out.size, 'Cache-Control': 'private, max-age=3600' });
+        const rs = fs.createReadStream(out.file);
+        rs.on('error', () => { try { res.end(); } catch {} });
+        return rs.pipe(res);
+      }
+      const fallbackUrl = p.k === 'img' ? p.imgs[0] : p.cover;
+      if (fallbackUrl) {
+        try {
+          const buf = await fetchCapped(fallbackUrl, IMG_PNG_DOWNLOAD_CAP);
+          const fmt = imgMagicFormat(buf);
+          lastCollage = { at: new Date().toISOString(), kind: p.k, tiles: 1, inBytes: buf.length, outBytes: buf.length, ms: 0, cache: 0, fallback: 1 };
+          res.writeHead(200, { 'Content-Type': fmt ? 'image/' + fmt : 'application/octet-stream', 'Content-Length': buf.length, 'Cache-Control': 'private, max-age=3600' });
+          return res.end(buf);
+        } catch (e) {
+          console.log('[collage] fallback FAIL ' + String((e && e.message) || e).slice(0, 80));
+        }
+      }
+      res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
+      return res.end('collage failed');
     }
     if (req.method === 'GET' && u.pathname === '/privacy') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -2145,7 +2361,7 @@ saveData(data);
 return json(res, 200, {
 ok: 'true', planToken: token,
 menuPrompt: '请选择保存方式',
-menuText: SLIM_MENU.map((x) => x[0]).join('\n'),
+menuText: SLIM_MENU.map((x) => x[0]).join('\n'), menuPrompt: SLIM_MENU_PROMPT,
 daysLeft: body.__card? daysLeftOf(body.__card): null,
 latestVer: latestVerSlim,
 updateUrl: body.__card? signedUpdateUrl(req, body.__card): '',
@@ -2333,4 +2549,4 @@ if (require.main === module) {
   initData().finally(() => server.listen(PORT, () => console.log('LU小红书保存助手 listening on ' + PORT + ', tikhub=' + (TIKHUB_KEY ? 'on' : 'off') + ', store=' + (USE_REDIS && redisReady ? 'redis' : 'file') + ', freeTest=' + FREE_TEST)));
 }
 
-module.exports = { imgMagicFormat, signImgPngToken, verifyImgPngToken, imgPngHostAllowed, parseViaPage, parseViaTikhub, parseNote, resolveShortLink, mergeResults, toOriginalImage, extractLink, liveSoundPendingOf, buildGroups, coverFieldsOf, xhsCoverFileName, slimPlanOf, SLIM_MENU, server, cacheGet, cacheSet, initData };
+module.exports = { imgMagicFormat, signImgPngToken, verifyImgPngToken, imgPngHostAllowed, signCollageToken, verifyCollageToken, collageGrid, parseViaPage, parseViaTikhub, parseNote, resolveShortLink, mergeResults, toOriginalImage, extractLink, liveSoundPendingOf, buildGroups, coverFieldsOf, xhsCoverFileName, slimPlanOf, SLIM_MENU, server, cacheGet, cacheSet, initData };
