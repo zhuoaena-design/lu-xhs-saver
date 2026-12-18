@@ -898,8 +898,8 @@ function buildGroups(media) {
       imgByIdx.push(m.url);
       if (m.role === 'cover') { if (!groups.cover) groups.cover = m.url; groups.images.push(m.url); }
       else groups.images.push(m.url);
-    } else if (m.role === 'video') groups.video = m.url;
-    else if (m.role === 'video_origin') groups.videoOrigin = m.url;
+    } else if (m.role === 'video_origin') groups.videoOrigin = m.url;
+    else if (m.role === 'video' || (m.type === 'video' && m.role !== 'live_video')) { if (!groups.video) groups.video = m.url; }
     else if (m.role === 'live_video') groups.live.push({ image: imgByIdx[m.livePair] || null, video: m.url, audio: !!m.audio });
   }
   return groups;
@@ -1396,7 +1396,7 @@ const PRIVACY_HTML = `<!DOCTYPE html>
 </div></div></body></html>`;
 
 // v4122: /healthz 状态接口（build/platformHealth/lastTraces/counts，不含卡密/链接）
-const BUILD = 'v4126-thin5';
+const BUILD = 'v4126-thin7';
 const traceRing = [];
 const platformHealth = {};
 const healthCounts = { activateOk: 0, activateFail: 0, checkOk: 0, checkFail: 0, parseOk: 0, parseFail: 0 };
@@ -1427,8 +1427,8 @@ const SLIM_MENU = [
 ['🎧 提取音频 · 原声提取', 'audio'],
 ['📋 复制文案 · 标题正文', 'copy'],
 ['◎ 实况照片 · 动态 Live 图', 'live'],
-['🧩 缩略图拼图', 'collage'],
 ['📥 备份到备忘录 · 全部保存', 'memo'],
+['🎞️ 视频预览拼图 · 分镜网格', 'collage'],
 ['💬 热门评论 · 点赞最高', 'comments'],
 ['💌 反馈给卖家', 'feedback'],
 ];
@@ -1559,7 +1559,7 @@ function imgPngPlanUrl(origin, url, w, h) {
   if (px > IMG_PNG_MAX_PIXELS) return url;
   return origin + '/api/img-png?t=' + signImgPngToken(url, !px);
 }
-// ---------- v4126-thin5 缩略图拼图（Jn 2026-12-19：和 LU 那边一样） ----------
+// ---------- v4126-thin7 缩略图拼图（Jn 2026-12-19：和 LU 那边一样） ----------
 // 图文笔记图片拼格、视频笔记抽帧拼格，服务器 ffmpeg 生成 PNG，指令只存
 // albumItems 一项不用改。格 360x360 正方形裁切；2 张 2x1、3-4 张 2x2、
 // 5-6 张 3x2、7-9 张 3x3，不足格黑底补齐（不重复图片冒充内容）；单图不拼，
@@ -1567,6 +1567,7 @@ function imgPngPlanUrl(origin, url, w, h) {
 // 下载，失败降级封面；无 ffmpeg 降级第一张/封面原图，保存不失败。成品磁盘
 // 缓存 6h + 与转 PNG 共用串行队列 + 同内容合并，模式同 img-png。
 let lastCollage = null;
+let lastCollagePlan = null; // thin7 拼图计划诊断（不含完整地址/卡密）
 const collageInflight = new Map();
 function ffmpegQueue(fn) {
   const job = imgPngChain.then(fn);
@@ -1809,9 +1810,17 @@ plan.doneText = '✅ 实况照片已保存：' + livePairs.length + '张';
 if (!livePairs.length) plan.emptyText = '这篇没有实况照片';
  } else if (mode === 'collage') {
 plan.mode = 'images';
-const collageVideo = (g.video || g.videoOrigin || '').replace(/^http:\/\/([^/]+\.)?(xhscdn|xiaohongshu)\.com/i, 'https://$1$2.com');
+const collageNorm = (u) => String(u || '').replace(/^http:\/\/([^/]+\.(?:xhscdn|xiaohongshu)\.com)/i, 'https://$1');
+const collageCands = [g.video, g.videoOrigin,
+  ...(((result && result.media) || []).filter((m) => m && m.type === 'video' && m.role !== 'live_video').map((m) => m.url)),
+  result && result.groups && result.groups.video, result && result.groups && result.groups.videoOrigin]
+  .filter((u) => typeof u === 'string' && u).map(collageNorm);
+const collageVideo = collageCands.find((u) => imgPngHostAllowed(u)) || collageCands[0] || '';
 const collageImgs = [...new Set(g.images.filter((u) => typeof u === 'string' && u))].slice(0, 9);
-if (collageVideo && origin && imgPngHostAllowed(collageVideo)) {
+lastCollagePlan = { at: new Date().toISOString(), hasVideo: !!collageVideo,
+  videoHost: (() => { try { return collageVideo ? new URL(collageVideo).hostname : ''; } catch { return 'invalid'; } })(),
+  videoAllowed: !!collageVideo && imgPngHostAllowed(collageVideo), imgs: collageImgs.length, mode: 'collage' };
+if (collageVideo && origin) {
 plan.albumItems = [{ url: origin + '/api/collage?t=' + signCollageToken({ k: 'vid', v: collageVideo, cover: cover.coverUrl || null }), name: base }];
 } else if (collageImgs.length === 1) {
 const m0 = mediaImages.find((x) => x.url === collageImgs[0]) || {};
@@ -1821,7 +1830,7 @@ plan.albumItems = [{ url: origin + '/api/collage?t=' + signCollageToken({ k: 'im
 } else if (collageImgs.length) {
 plan.albumItems = [{ url: collageImgs[0], name: base }];
 }
-plan.doneText = '✅ 缩略图拼图已保存';
+plan.doneText = collageImgs.length === 1 && !collageVideo ? '✅ 这篇只有1张图，已保存原图' : '✅ 视频预览拼图已保存';
 if (!plan.albumItems.length) { plan.emptyText = '这篇没有可拼图的内容，换一条链接试试'; plan.errorText = plan.emptyText; }
 } else if (mode === 'feedback') {
 plan.feedbackText = 'Yelan516_'; plan.feedbackUrl = 'https://vlink.cc/yelan';
@@ -1859,7 +1868,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     if (req.method === 'GET' && u.pathname === '/healthz') {
-      return json(res, 200, { ok: true, build: BUILD, service: 'lu-xhs-thin', ffmpeg: !!FFMPEG_BIN, lastImgPng, lastCollage, lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), counts: healthCounts });
+      return json(res, 200, { ok: true, build: BUILD, service: 'lu-xhs-thin', ffmpeg: !!FFMPEG_BIN, lastImgPng, lastCollage, lastCollagePlan, lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), counts: healthCounts });
     }
 
     // v4126-thin4 图片转 PNG 代理：验签 + 图床白名单 + 30MB 上限 + 串行转码 +
@@ -1903,12 +1912,13 @@ const server = http.createServer(async (req, res) => {
       return rs.pipe(res);
     }
 
-    // v4126-thin5 缩略图拼图：验签 + 白名单 + 串行生成 + 成品缓存 6h 流式
+    // v4126-thin7 缩略图拼图：验签 + 白名单 + 串行生成 + 成品缓存 6h 流式
     // 下发；生成失败/无 ffmpeg 降级第一张或封面原图，保存不失败。
     if (req.method === 'GET' && u.pathname === '/api/collage') {
       const p = verifyCollageToken(u.searchParams.get('t'));
       if (!p) { res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('forbidden'); }
-      const out = await collageFile(p);
+      const collageUrlsOk = (p.k === 'img' ? p.imgs : [p.v]).every((x) => imgPngHostAllowed(x));
+      const out = collageUrlsOk ? await collageFile(p) : null;
       if (out) {
         res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': out.size, 'Cache-Control': 'private, max-age=3600' });
         const rs = fs.createReadStream(out.file);
