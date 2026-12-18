@@ -1,4 +1,11 @@
 // LU小红书保存助手 · 服务器 v4（零依赖 Node.js）
+// v4124 改动（2026-12-18 Jn 决定红书助手加「保存封面」；在未部署的 v4123 基础上叠加，部署一次到位）：
+//    parse / live-sound 响应纯附加封面字段 coverUrl/coverW/coverH/coverFilename，指令菜单加一项即可消费。
+//    封面选取：优先 media 里 role='cover' 的 spectrum 封面（视频笔记），没有则取第一张 type='image'
+//    （图文/实况笔记首图即封面，规格书 §3.3）；地址均为既有 ci.xiaohongshu.com 原文件地址，不新增
+//    任何上游/付费调用。字段在响应组装时现算（不入缓存），旧缓存结果也自动带封面字段，缓存键不升版。
+//    media/groups/text/stats/meta/comments 等旧字段逐字不变，已验收的单图/作品数据/实况线路不动。
+//    coverFilename 按 LU保存助手 luFileName 同规则：LU小红书-<标题>@Yelan516_-<yyyyMMdd-HHmmss>（无扩展名、无「封面」后缀，与 LU 一致）。
 // v4.10.16 改动（2026-12-12 Jn 决定：取消更新口令，改服务器签发更新链接）：/api/check 与解析 426 的
 //    updateUrl 改为本站签名链接 /update?t=<token>（HMAC-SHA256，绑定卡号+设备+latestVer，30 分钟有效），
 //    不再下发 updateCode、不再读更新中心 Redis 口令；后台填的 iCloud 更新链接只在验签通过的 /update 页
@@ -853,6 +860,32 @@ function buildGroups(media) {
   }
   return groups;
 }
+// v4124 保存封面：从既有 media 现算封面字段（纯附加，旧字段不变）。
+// 优先 role='cover'（视频笔记 spectrum 封面，与 groups.cover 同源）；无则第一张图片（图文/实况首图即封面）。
+// 不给首图打 role、不改 groups.cover 旧语义，避免影响保存图片/一键全存的既有过滤与计数。
+function xhsStamp(d) {
+  const t = new Date((d || new Date()).getTime() + 8 * 3600 * 1000); // Asia/Shanghai，与 LU luStamp 同规则
+  const p2 = (n) => String(n).padStart(2, '0');
+  return '' + t.getUTCFullYear() + p2(t.getUTCMonth() + 1) + p2(t.getUTCDate()) + '-' + p2(t.getUTCHours()) + p2(t.getUTCMinutes()) + p2(t.getUTCSeconds());
+}
+function xhsCoverFileName(text) {
+  let title = String((text && (text.title || String(text.body || '').split(/\r?\n/)[0] || text.author)) || '').replace(/[\/\\:*?"<>|\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+  title = Array.from(title).slice(0, 40).join('').trim();
+  return 'LU小红书' + (title ? '-' + title : '') + '@Yelan516_-' + xhsStamp();
+}
+function coverFieldsOf(result) {
+  const media = (result && Array.isArray(result.media)) ? result.media : [];
+  const cov = media.find((m) => m && m.type === 'image' && m.role === 'cover' && typeof m.url === 'string' && m.url)
+    || media.find((m) => m && m.type === 'image' && typeof m.url === 'string' && m.url)
+    || null;
+  if (!cov) return { coverUrl: null, coverW: null, coverH: null, coverFilename: null };
+  return {
+    coverUrl: cov.url,
+    coverW: Number(cov.w) > 0 ? Number(cov.w) : null,
+    coverH: Number(cov.h) > 0 ? Number(cov.h) : null,
+    coverFilename: xhsCoverFileName(result && result.text),
+  };
+}
 function pageComplete(pg) {
   if (!pg) return false;
   const imgs = Array.isArray(pg.images) ? pg.images : [];
@@ -864,11 +897,25 @@ function pageComplete(pg) {
   return true;
 }
 
+// v4123：短链先免费跟随跳转解开长链（拿 noteId 查缓存；TikHub 首调失败时用长链重试一次）。
+// 背景（2026-12-17 实测）：xhslink.com/o/ 短链跳转后无 xsec_token，页面路线拿不到笔记，
+// 只剩 TikHub 一条路；首调形态失败时无重试就直接 422。解链是免费 GET，不花付费额度。
+async function resolveShortLink(url) {
+  if (!/xhslink\.(com|cn)/i.test(url)) return null;
+  try {
+    const r = await fetch(url, { headers: { 'User-Agent': UA, 'Accept': 'text/html' } });
+    const finalUrl = r.url || '';
+    try { if (r.body) await r.body.cancel(); } catch {}
+    return (finalUrl && finalUrl !== url) ? finalUrl : null;
+  } catch { return null; }
+}
+
 async function parseNote(url, ctx, rawText) {
   // v4.10.7：TikHub share_text 优先传完整分享文本（含口令），新短链只传裸链接时上游 HTTP 400
   const shareText = (rawText && String(rawText).includes(url)) ? String(rawText) : url;
+  const resolvedUrl = await resolveShortLink(url);
   // v4.4 缓存：长链直接按 noteId 查；短链先走免费页面路线拿到 noteId 再查——命中就跳过 TikHub 付费调用
-  let noteId = noteIdFromUrl(url);
+  let noteId = noteIdFromUrl(url) || noteIdFromUrl(resolvedUrl || '');
   if (noteId) {
     const c = await cacheGet(noteId);
     if (c) { console.log('[xhs] cache hit ' + noteId); const hit = Object.assign({}, c, { cached: true }); hit.liveSoundPending = liveSoundPendingOf(hit); return hit; }
@@ -896,6 +943,10 @@ async function parseNote(url, ctx, rawText) {
   }
   if (TIKHUB_KEY) {
     try { tik = await parseViaTikhub(shareText, ctx); } catch (e) { lastErr = e; console.log('[xhs] route=tikhub failed: ' + (e && e.message)); }
+    // v4123：首调失败且有解开的长链、且长链与首调形态不同 → 用长链重试一次（预算闸门照常计数）
+    if (!tik && resolvedUrl && resolvedUrl !== shareText && !(ctx && ctx.budgetBlocked)) {
+      try { tik = await parseViaTikhub(resolvedUrl, ctx); } catch (e) { lastErr = e; console.log('[xhs] route=tikhub retry-resolved failed: ' + (e && e.message)); }
+    }
   }
   if (ctx && ctx.budgetBlocked) console.log('[xhs] tikhub skipped/blocked by monthly paid budget');
   if (tik && tik.noteId && !noteId) noteId = tik.noteId;
@@ -1295,6 +1346,23 @@ const PRIVACY_HTML = `<!DOCTYPE html>
 <p>本政策如有变更，会在本页更新并注明日期。</p>
 </div></div></body></html>`;
 
+// v4122: /healthz 状态接口（build/platformHealth/lastTraces/counts，不含卡密/链接）
+const BUILD = 'v4124';
+const traceRing = [];
+const platformHealth = {};
+const healthCounts = { activateOk: 0, activateFail: 0, checkOk: 0, checkFail: 0, parseOk: 0, parseFail: 0 };
+let lastRequestAt = null, lastRequestStage = '';
+function traceRecord(platform, stage, ok, detail) {
+  const at = new Date().toISOString();
+  lastRequestAt = at; lastRequestStage = stage;
+  const clean = String(detail || '').replace(/https?:\/\/\S+/g, '').replace(/XHS-[A-Za-z0-9-]+/g, '').slice(0, 120);
+  traceRing.push({ at, platform, stage, ok: !!ok, detail: clean });
+  if (traceRing.length > 50) traceRing.shift();
+  const h = platformHealth[platform] || (platformHealth[platform] = { okCount: 0, failCount: 0, lastOkAt: null, lastFailAt: null, lastFailStage: '', source: 'traffic' });
+  if (ok) { h.okCount++; h.lastOkAt = at; } else { h.failCount++; h.lastFailAt = at; h.lastFailStage = stage; }
+  const key = stage + (ok ? 'Ok' : 'Fail');
+  if (key in healthCounts) healthCounts[key]++;
+}
 const server = http.createServer(async (req, res) => {
   try {
     const u = new URL(req.url, 'http://localhost');
@@ -1302,6 +1370,9 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
       res.end('LU小红书保存助手 server ok');
       return;
+    }
+    if (req.method === 'GET' && u.pathname === '/healthz') {
+      return json(res, 200, { ok: true, build: BUILD, service: 'lu-xhs-saver', lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), counts: healthCounts });
     }
     if (req.method === 'GET' && u.pathname === '/privacy') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -1413,8 +1484,8 @@ const server = http.createServer(async (req, res) => {
       normalizeData();
       const card = findCard(b.card);
       const cIp = clientIpOf(req), cModel = typeof b.model === 'string' ? b.model : '', cOs = typeof b.os === 'string' ? b.os : '';
-      if (!card) return json(res, 200, { ok: 'false', error: '卡密不存在，请检查后重试' });
-      if (card.status === 'revoked') return json(res, 200, { ok: 'false', error: '该卡密已被作废，请联系卖家' });
+      if (!card) { traceRecord('shortcut', 'activate', false, 'card-not-found'); return json(res, 200, { ok: 'false', error: '卡密不存在，请检查后重试' }); }
+      if (card.status === 'revoked') { traceRecord('shortcut', 'activate', false, 'revoked'); return json(res, 200, { ok: 'false', error: '该卡密已被作废，请联系卖家' }); }
       if (!card.activatedAt) {
         card.activatedAt = new Date().toISOString();
         card.expiresAt = new Date(Date.now() + 365 * 86400000).toISOString();
@@ -1430,7 +1501,7 @@ const server = http.createServer(async (req, res) => {
         card.deviceId = b.deviceId || genDeviceId();
         card.prevDeviceId = null; card.deviceRotatedAt = Date.now(); card.shareSuspect = false; card.lastCurrentIp = null;
       } else if (b.deviceId && card.deviceId !== b.deviceId) {
-        return json(res, 200, { ok: 'false', error: DEVICE_ERR });
+        traceRecord('shortcut', 'activate', false, 'bound-other'); return json(res, 200, { ok: 'false', error: DEVICE_ERR });
       } else if (!b.deviceId) {
         // 已绑定且未带 deviceId：只凭卡号不能取回绑定，换设备须客服后台解绑后在新设备激活
         return json(res, 200, { ok: 'false', error: DEVICE_ERR });
@@ -1438,8 +1509,9 @@ const server = http.createServer(async (req, res) => {
       b.deviceId = card.deviceId;
       touchCardMeta(card, { ip: cIp, model: cModel, os: cOs });
       const v = validateCard(b, cIp);
-      if (v.error) return json(res, 200, { ok: 'false', error: v.error, expiresAt: v.expiresAt, expireDate: v.expiresAt, daysLeft: v.daysLeft });
+      if (v.error) { traceRecord('shortcut', 'activate', false, 'validate-fail'); return json(res, 200, { ok: 'false', error: v.error, expiresAt: v.expiresAt, expireDate: v.expiresAt, daysLeft: v.daysLeft }); }
       saveData(data);
+      traceRecord('shortcut', 'activate', true, '');
       return json(res, 200, { ok: 'true', deviceId: card.deviceId, activatedAt: card.activatedAt, expiresAt: card.expiresAt, expireDate: card.expiresAt, daysLeft: daysLeftOf(card), message: `激活成功，年卡剩余 ${daysLeftOf(card)} 天` });
     }
 
@@ -1449,14 +1521,15 @@ const server = http.createServer(async (req, res) => {
       normalizeData();
       const cIp = clientIpOf(req), cModel = typeof b.model === 'string' ? b.model : '', cOs = typeof b.os === 'string' ? b.os : '';
       const v = validateCard(b, cIp);
-      if (v.error) return json(res, 200, { ok: 'false', error: v.error, daysLeft: v.daysLeft ?? null, expiresAt: v.expiresAt ?? null, expireDate: v.expiresAt ?? null });
-      if (!v.card.activatedAt) return json(res, 200, { ok: 'false', error: '卡密尚未激活，请先激活' });
+      if (v.error) { traceRecord('shortcut', 'check', false, 'validate-fail'); return json(res, 200, { ok: 'false', error: v.error, daysLeft: v.daysLeft ?? null, expiresAt: v.expiresAt ?? null, expireDate: v.expiresAt ?? null }); }
+      if (!v.card.activatedAt) { traceRecord('shortcut', 'check', false, 'not-activated'); return json(res, 200, { ok: 'false', error: '卡密尚未激活，请先激活' }); }
       if (!v.card.deviceId && b.deviceId) { v.card.deviceId = b.deviceId; saveData(data); }
       // expireDate 是规格书 §1.3 的字段名，LU 代码用 expiresAt —— 两个都回，值相同（差异已记录）
       const out = { ok: 'true', expiresAt: v.card.expiresAt, expireDate: v.card.expiresAt, daysLeft: daysLeftOf(v.card), latestVer: (data.appConfig && data.appConfig.latestVer) || 0, updateNote: '', updateUrl: signedUpdateUrl(req, v.card) };
       // v4.10.13：deviceId 由 App 钥匙串稳定持有，不再轮换；check 只验绑定一致（validateCard 已拦不一致/缺失）。
       out.deviceId = v.card.deviceId || null;
       touchCardMeta(v.card, { ip: cIp, model: cModel, os: cOs });
+      traceRecord('shortcut', 'check', true, '');
       return json(res, 200, out);
     }
 
@@ -1529,8 +1602,8 @@ const server = http.createServer(async (req, res) => {
       if (!FREE_TEST) {
         normalizeData();
         const v = validateCard(body, clientIpOf(req));
-        if (v.error) return json(res, v.code, { ok: 'false', error: v.error, daysLeft: v.daysLeft ?? null });
-        if (!v.card.activatedAt) return json(res, 200, { ok: 'false', error: '卡密尚未激活，请先激活' });
+        if (v.error) { traceRecord('xiaohongshu', 'parse', false, 'validate-fail'); return json(res, v.code, { ok: 'false', error: v.error, daysLeft: v.daysLeft ?? null }); }
+        if (!v.card.activatedAt) { traceRecord('xiaohongshu', 'parse', false, 'not-activated'); return json(res, 200, { ok: 'false', error: '卡密尚未激活，请先激活' }); }
         if (!v.card.deviceId && body.deviceId) { v.card.deviceId = body.deviceId; saveData(data); }
         touchCardMeta(v.card, { ip: clientIpOf(req), model: typeof body.model === 'string' ? body.model : '', os: typeof body.os === 'string' ? body.os : '' });
         body.__card = v.card;
@@ -1564,8 +1637,8 @@ const server = http.createServer(async (req, res) => {
         body.__card.dayCount++;
       }
       const url = extractLink(body.url || body.text || '');
-      if (!url) return json(res, 400, { ok: 'false', error: '没有找到链接' });
-      if (!XHS_HOSTS.test(url)) return json(res, 422, { ok: 'false', error: '只支持小红书链接' });
+      if (!url) { traceRecord('xiaohongshu', 'parse', false, 'no-link'); return json(res, 400, { ok: 'false', error: '没有找到链接' }); }
+      if (!XHS_HOSTS.test(url)) { traceRecord('xiaohongshu', 'parse', false, 'not-xhs-link'); return json(res, 422, { ok: 'false', error: '只支持小红书链接' }); }
       const t0 = Date.now();
       const ctx = { calls: [], card: body.__card || null };
       try {
@@ -1575,7 +1648,8 @@ const server = http.createServer(async (req, res) => {
         for (const m of result.media) if (m && typeof m.url === 'string' && m.url.startsWith('http://')) m.url = 'https://' + m.url.slice(7); // v4.10.9 http→https
         // v4.2 分组返回：指令销售版可直接取 groups，省掉本地分类循环（逻辑藏服务器）
         const groups42 = buildGroups(result.media);
-        const resp = { ok: 'true', platform: 'xiaohongshu', media: result.media, groups: groups42, text: result.text, stats: result.stats, meta: result.meta || null, comments: result.comments || [], cached: !!result.cached, liveSoundPending: liveSoundPendingOf(result), liveSoundPendingText: liveSoundPendingOf(result) ? 'true' : 'false' };
+        const cover42 = coverFieldsOf(result); // v4124 纯附加封面字段
+        const resp = { ok: 'true', platform: 'xiaohongshu', media: result.media, groups: groups42, text: result.text, stats: result.stats, meta: result.meta || null, comments: result.comments || [], cached: !!result.cached, liveSoundPending: liveSoundPendingOf(result), liveSoundPendingText: liveSoundPendingOf(result) ? 'true' : 'false', ...cover42 };
         if (body.__card) {
           body.__card.useCount++;
           body.__card.lastUsedAt = new Date().toISOString();
@@ -1584,10 +1658,12 @@ const server = http.createServer(async (req, res) => {
           resp.expiresAt = body.__card.expiresAt;
           resp.expireDate = body.__card.expiresAt;
         }
+        traceRecord('xiaohongshu', 'parse', true, 'cached=' + (result.cached ? '1' : '0') + ' cover=' + (cover42.coverUrl ? '1' : '0') + (cover42.coverW && cover42.coverH ? ' ' + cover42.coverW + 'x' + cover42.coverH : '')); // v4124 trace 带封面有无/尺寸，healthz 可核
         recordParse({ ok: true, card: body.__card || null, cardKey: body.__card ? body.__card.key : '', tikhubCalls: ctx.calls.length, cost: callCost(ctx.calls), cached: !!result.cached, saved: result.cached ? (result.media.some(m => m.role === 'video' || m.role === 'video_origin') ? COST_IMAGE_CALL + COST_VIDEO_CALL : COST_IMAGE_CALL) : 0, ms: Date.now() - t0, noteId: result.noteId || null, title: result.text ? result.text.title : '', url });
         saveData(data);
         return json(res, 200, resp);
       } catch (e) {
+        traceRecord('xiaohongshu', 'parse', false, 'parse-fail');
         recordParse({ ok: false, card: body.__card || null, cardKey: body.__card ? body.__card.key : '', tikhubCalls: ctx.calls.length, cost: callCost(ctx.calls), ms: Date.now() - t0, error: e && e.message, url });
         saveData(data);
         // 买家侧只给净化文案（Jn 话术纪律：上游原始报错/内部细节绝不外露）；原始报错已记进上方 recordParse 的后台失败列表
@@ -1660,7 +1736,7 @@ const server = http.createServer(async (req, res) => {
         const noteId = result.noteId || nid0 || null;
         if (upgraded && noteId) cacheSet(noteId, result).catch(() => {});
         for (const m of result.media) if (m && typeof m.url === 'string' && m.url.startsWith('http://')) m.url = 'https://' + m.url.slice(7);
-        const resp = { ok: 'true', platform: 'xiaohongshu', media: result.media, groups: buildGroups(result.media), text: result.text, stats: result.stats, meta: result.meta || null, comments: result.comments || [], cached: !!result.cached, liveSoundPending: result.liveSoundPending, liveSoundPendingText: result.liveSoundPending ? 'true' : 'false', soundUpgraded: upgraded };
+        const resp = { ok: 'true', platform: 'xiaohongshu', media: result.media, groups: buildGroups(result.media), text: result.text, stats: result.stats, meta: result.meta || null, comments: result.comments || [], cached: !!result.cached, liveSoundPending: result.liveSoundPending, liveSoundPendingText: result.liveSoundPending ? 'true' : 'false', soundUpgraded: upgraded, ...coverFieldsOf(result) }; // v4124 纯附加封面字段，与 parse 同形
         if (body.__card) { saveData(data); resp.daysLeft = daysLeftOf(body.__card); resp.expiresAt = body.__card.expiresAt; }
         recordParse({ ok: true, card: body.__card || null, cardKey: body.__card ? body.__card.key : '', tikhubCalls: ctx.calls.length, cost: callCost(ctx.calls), cached: !ctx.calls.length, saved: !ctx.calls.length ? COST_IMAGE_CALL : 0, ms: Date.now() - t0, noteId, title: result.text ? result.text.title : '', url });
         saveData(data);
@@ -1796,4 +1872,4 @@ if (require.main === module) {
   initData().finally(() => server.listen(PORT, () => console.log('LU小红书保存助手 listening on ' + PORT + ', tikhub=' + (TIKHUB_KEY ? 'on' : 'off') + ', store=' + (USE_REDIS && redisReady ? 'redis' : 'file') + ', freeTest=' + FREE_TEST)));
 }
 
-module.exports = { parseViaPage, parseViaTikhub, parseNote, mergeResults, toOriginalImage, extractLink, liveSoundPendingOf, buildGroups, server, cacheGet, cacheSet, initData };
+module.exports = { parseViaPage, parseViaTikhub, parseNote, resolveShortLink, mergeResults, toOriginalImage, extractLink, liveSoundPendingOf, buildGroups, coverFieldsOf, xhsCoverFileName, server, cacheGet, cacheSet, initData };
