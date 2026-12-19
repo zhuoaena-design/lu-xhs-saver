@@ -1396,7 +1396,7 @@ const PRIVACY_HTML = `<!DOCTYPE html>
 </div></div></body></html>`;
 
 // v4122: /healthz 状态接口（build/platformHealth/lastTraces/counts，不含卡密/链接）
-const BUILD = 'v4126-thin15';
+const BUILD = 'v4126-thin16';
 const traceRing = [];
 const platformHealth = {};
 const healthCounts = { activateOk: 0, activateFail: 0, checkOk: 0, checkFail: 0, parseOk: 0, parseFail: 0 };
@@ -1412,6 +1412,29 @@ function traceRecord(platform, stage, ok, detail) {
   const key = stage + (ok ? 'Ok' : 'Fail');
   if (key in healthCounts) healthCounts[key]++;
 }
+
+// thin16 全程记录（Jn 2026-12-19 批准）：每次运行一条持久记录进共用数据（Redis，重启不丢），
+// 后台按卡/时间查真实原因。异步写、不阻塞买家；失败/慢优先保留，成功先被挤掉；总量封顶。
+function runLog(entry) {
+  try {
+    normalizeData();
+    if (!Array.isArray(data.runLog)) data.runLog = [];
+    const e = { t: new Date().toISOString(), ...entry };
+    if (e.card) e.card = String(e.card).slice(0, 24);
+    if (e.err) e.err = String(e.err).slice(0, 160);
+    if (e.url) e.url = String(e.url).slice(0, 300);
+    data.runLog.unshift(e);
+    while (data.runLog.length > 300) {
+      let idx = -1;
+      for (let i = data.runLog.length - 1; i >= 0; i--) {
+        if (data.runLog[i].ok && !(data.runLog[i].ms > 60000)) { idx = i; break; }
+      }
+      data.runLog.splice(idx >= 0 ? idx : data.runLog.length - 1, 1);
+    }
+    saveData(data);
+  } catch {}
+}
+function maskCard(k) { const s = String(k || ''); return s.length > 8 ? s.slice(0, 4) + '…' + s.slice(-4) : s; }
 
 // ---------- v4126 瘦版指令（纯附加：旧端点/旧指令响应逐字不变） ----------
 // 两段式：POST /api/slim 解析一次并下发菜单文本+计划令牌；买家选完菜单后
@@ -2015,7 +2038,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     if (req.method === 'GET' && u.pathname === '/healthz') {
-      return json(res, 200, { ok: true, build: BUILD, service: 'lu-xhs-thin', ffmpeg: !!FFMPEG_BIN, lastImgPng, lastCollage, lastCollagePlan, lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), counts: healthCounts });
+      return json(res, 200, { ok: true, build: BUILD, service: 'lu-xhs-thin', ffmpeg: !!FFMPEG_BIN, lastImgPng, lastCollage, lastCollagePlan, lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), counts: healthCounts, lastRuns: (Array.isArray(data.runLog) ? data.runLog.slice(0, 5).map(r => ({ ...r, card: maskCard(r.card), url: undefined })) : []) });
     }
 
     // v4126-thin4 图片转 PNG 代理：验签 + 图床白名单 + 30MB 上限 + 串行转码 +
@@ -2487,10 +2510,11 @@ const server = http.createServer(async (req, res) => {
 // ---------- v4126 瘦版：第一段 解析一次 + 下发菜单 ----------
 if (req.method === 'POST' && u.pathname === '/api/slim') {
 const body = JSON.parse(await readBody(req) || '{}');
+const runId = crypto.randomBytes(4).toString('hex');
 if (!FREE_TEST) {
 normalizeData();
 const v = validateCard(body, clientIpOf(req));
-if (v.error) { traceRecord('xiaohongshu', 'parse', false, 'slim-validate-fail'); return json(res, v.code, { ok: 'false', error: v.error, daysLeft: v.daysLeft?? null});}
+if (v.error) { traceRecord('xiaohongshu', 'parse', false, 'slim-validate-fail'); runLog({ runId, stage: 'validate', ok: false, err: v.error, device: String(body.deviceId || '').slice(0, 40) }); return json(res, v.code, { ok: 'false', error: v.error, daysLeft: v.daysLeft?? null});}
 if (!v.card.activatedAt) { traceRecord('xiaohongshu', 'parse', false, 'slim-not-activated'); return json(res, 200, { ok: 'false', error: '卡密尚未激活，请先激活'});}
 if (!v.card.deviceId && body.deviceId) { v.card.deviceId = body.deviceId; saveData(data);}
 touchCardMeta(v.card, { ip: clientIpOf(req), model: typeof body.model === 'string'? body.model: '', os: typeof body.os === 'string'? body.os: ''});
@@ -2535,7 +2559,7 @@ if (cap > 0 && body.__card.dayCount >= cap) { saveData(data); return json(res, 4
 body.__card.dayCount++;
 }
 const url = extractLink(body.url || body.text || '');
-if (!url) { traceRecord('xiaohongshu', 'parse', false, 'slim-no-link'); return json(res, 400, { ok: 'false', error: '没有找到链接'});}
+if (!url) { traceRecord('xiaohongshu', 'parse', false, 'slim-no-link'); runLog({ runId, stage: 'link', ok: false, err: 'no-link', card: body.__card ? body.__card.key : '' }); return json(res, 400, { ok: 'false', error: '没有找到链接'});}
 if (!XHS_HOSTS.test(url)) { traceRecord('xiaohongshu', 'parse', false, 'slim-not-xhs-link'); return json(res, 422, { ok: 'false', error: '只支持小红书链接'});}
 const t0 = Date.now();
 const ctx = { calls: [], card: body.__card || null};
@@ -2547,12 +2571,12 @@ const token = crypto.randomBytes(12).toString('hex');
 slimPlans.set(token, { result, url, text: String(body.text || body.url || ''), cardKey: body.__card? body.__card.key: '', at: Date.now()});
 for (const [k, v] of slimPlans) if (Date.now() - v.at > 15 * 60 * 1000) slimPlans.delete(k);
 if (body.__card) { body.__card.useCount++; body.__card.lastUsedAt = new Date().toISOString();}
-traceRecord('xiaohongshu', 'parse', true, 'slim cached=' + (result.cached? '1': '0'));
+traceRecord('xiaohongshu', 'parse', true, 'slim cached=' + (result.cached? '1': '0')); runLog({ runId, stage: 'parse', ok: true, ms: Date.now() - t0, cached: !!result.cached, noteId: result.noteId || '', card: body.__card ? body.__card.key : '', url });
 prewarmCollage(result);
 recordParse({ ok: true, card: body.__card || null, cardKey: body.__card? body.__card.key: '', tikhubCalls: ctx.calls.length, cost: callCost(ctx.calls), cached:!!result.cached, saved: result.cached? COST_IMAGE_CALL: 0, ms: Date.now() - t0, noteId: result.noteId || null, title: result.text? result.text.title: '', url});
 saveData(data);
 return json(res, 200, {
-ok: 'true', planToken: token,
+ok: 'true', planToken: token, runId,
 menuPrompt: '请选择保存方式',
 menuText: SLIM_MENU.map((x) => x[0]).join('\n'), menuPrompt: SLIM_MENU_PROMPT,
 daysLeft: body.__card? daysLeftOf(body.__card): null,
@@ -2560,11 +2584,29 @@ latestVer: latestVerSlim,
 updateUrl: body.__card? signedUpdateUrl(req, body.__card): '',
 });
 } catch (e) {
-traceRecord('xiaohongshu', 'parse', false, 'slim-parse-fail');
+traceRecord('xiaohongshu', 'parse', false, 'slim-parse-fail'); runLog({ runId, stage: 'parse', ok: false, ms: Date.now() - t0, err: e && e.message, card: body.__card ? body.__card.key : '', url });
 recordParse({ ok: false, card: body.__card || null, cardKey: body.__card? body.__card.key: '', tikhubCalls: ctx.calls.length, cost: callCost(ctx.calls), ms: Date.now() - t0, error: e && e.message, url});
 saveData(data);
 return json(res, 422, { ok: 'false', error: '这个链接暂时没解析成功，可能是平台拦截或系统繁忙，请稍后重试，或换一条分享链接'});
 }
+}
+
+// thin16：App 下载结果上报（完成/失败/慢），进全程记录，后台可查真实原因
+if (req.method === 'POST' && u.pathname === '/api/app-report') {
+const body = JSON.parse(await readBody(req) || '{}');
+let cardKey = '';
+if (!FREE_TEST) {
+normalizeData();
+const v = validateCard(body, clientIpOf(req));
+if (v.error) return json(res, v.code, { ok: 'false', error: v.error });
+cardKey = v.card.key;
+}
+runLog({ stage: 'app-download', ok: body.ok === true || body.ok === 'true',
+  ms: Number(body.ms) || 0, firstByteMs: Number(body.firstByteMs) || 0,
+  slowestSegMs: Number(body.slowestSegMs) || 0, bytes: Number(body.bytes) || 0,
+  host: String(body.host || '').slice(0, 80), err: body.err || '', card: cardKey,
+  device: String(body.deviceId || '').slice(0, 40) });
+return json(res, 200, { ok: 'true' });
 }
 
 // ---------- v4126 瘦版：第二段 按所选菜单下发执行计划（不重复解析） ----------
@@ -2614,7 +2656,7 @@ if (nid) cacheSet(nid, result).catch(() => {});
 recordParse({ ok: true, card, cardKey: card? card.key: '', tikhubCalls: ctx.calls.length, cost: callCost(ctx.calls), cached:!ctx.calls.length, saved: 0, ms: 0, noteId: result.noteId || null, title: result.text? result.text.title: '', url: entry.url});
 saveData(data);
 }
-traceRecord('xiaohongshu', 'parse', true, 'slim-plan mode=' + mode);
+traceRecord('xiaohongshu', 'parse', true, 'slim-plan mode=' + mode); runLog({ stage: 'plan', ok: true, mode, card: card ? card.key : '', url: entry.url });
 return json(res, 200, slimPlanOf(result, entry.url, mode, requestOrigin(req)));
 }
 
