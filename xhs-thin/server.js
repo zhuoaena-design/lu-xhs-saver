@@ -1413,28 +1413,82 @@ function traceRecord(platform, stage, ok, detail) {
   if (key in healthCounts) healthCounts[key]++;
 }
 
-// thin16 全程记录（Jn 2026-12-19 批准）：每次运行一条持久记录进共用数据（Redis，重启不丢），
-// 后台按卡/时间查真实原因。异步写、不阻塞买家；失败/慢优先保留，成功先被挤掉；总量封顶。
-function runLog(entry) {
+
+// v4126-thin16 全程记录（Jn 2026-12-19 问：买家点击后中断/失败/成功都要能查真实原因）：
+// 每次 /api/slim 生成运行编号，验卡/须知/链接/解析/选菜单/下发计划各阶段记进同一条记录，
+// App 下载结束可 POST /api/run-report 补报用时/首数据/最慢段/错误码。记录异步写 Redis 独立 key
+// （lu-xhs-saver:run:<id>，30 天过期），不等待、不新增付费解析，写失败不影响保存。
+// 成本闸：本实例单日记录写入超过 5000 次后只写失败/慢解析/App 补报，成功记录先停，功能照常。
+// healthz 只露脱敏摘要（编号/阶段/模式/耗时，无卡密/链接/IP）；完整记录凭 ADMIN_KEY 查
+// GET /api/run-trace?id=<编号>&k=<ADMIN_KEY>（瘦版需在 Render 补 ADMIN_KEY 环境变量，
+// /api/admin/* 在瘦版仍被守卫 403，不会因此打开后台）。
+const RUN_TRACE_TTL_SEC = 30 * 24 * 3600;
+const RUN_TRACE_DAILY_WRITE_CAP = 5000;
+const runTraceMem = new Map(); // 无 Redis 时的本地兜底（开发/模拟）
+const lastRuns = []; // 脱敏摘要环，healthz 展示
+let runTraceWriteDay = '', runTraceWritesToday = 0;
+function newRunId() {
+  return 'R' + Date.now().toString(36).toUpperCase() + crypto.randomBytes(3).toString('hex').toUpperCase();
+}
+function runTraceAllowed(important) {
+  const day = new Date().toISOString().slice(0, 10);
+  if (runTraceWriteDay !== day) { runTraceWriteDay = day; runTraceWritesToday = 0; }
+  if (!important && runTraceWritesToday >= RUN_TRACE_DAILY_WRITE_CAP) return false;
+  runTraceWritesToday++;
+  return true;
+}
+function runSummary(run) {
+  const last = run.events[run.events.length - 1] || {};
+  return { id: run.id, at: run.updatedAt, stage: last.stage || '', ok: last.ok !== false,
+    mode: run.mode || '', ms: run.ms || null, cached: run.cached ?? null,
+    media: run.mediaCount ?? null, err: run.err || '' };
+}
+function runTraceSave(run, important) {
   try {
-    normalizeData();
-    if (!Array.isArray(data.runLog)) data.runLog = [];
-    const e = { t: new Date().toISOString(), ...entry };
-    if (e.card) e.card = String(e.card).slice(0, 24);
-    if (e.err) e.err = String(e.err).slice(0, 160);
-    if (e.url) e.url = String(e.url).slice(0, 300);
-    data.runLog.unshift(e);
-    while (data.runLog.length > 300) {
-      let idx = -1;
-      for (let i = data.runLog.length - 1; i >= 0; i--) {
-        if (data.runLog[i].ok && !(data.runLog[i].ms > 60000)) { idx = i; break; }
-      }
-      data.runLog.splice(idx >= 0 ? idx : data.runLog.length - 1, 1);
+    run.updatedAt = new Date().toISOString();
+    const sum = runSummary(run);
+    const ix = lastRuns.findIndex((x) => x.id === run.id);
+    if (ix >= 0) lastRuns[ix] = sum; else lastRuns.push(sum);
+    while (lastRuns.length > 10) lastRuns.shift();
+    if (!runTraceAllowed(!!important)) return;
+    const raw = JSON.stringify(run).slice(0, 8000);
+    if (USE_REDIS && redisReady) {
+      redisCmd(['SET', 'lu-xhs-saver:run:' + run.id, raw, 'EX', String(RUN_TRACE_TTL_SEC)])
+        .catch((e) => console.log('[run-trace] save FAIL ' + String((e && e.message) || e).slice(0, 80)));
+    } else {
+      runTraceMem.set(run.id, raw);
+      while (runTraceMem.size > 200) runTraceMem.delete(runTraceMem.keys().next().value);
     }
-    saveData(data);
   } catch {}
 }
-function maskCard(k) { const s = String(k || ''); return s.length > 8 ? s.slice(0, 4) + '…' + s.slice(-4) : s; }
+function runEvent(run, stage, ok, extra, important) {
+  try {
+    const ev = { t: Date.now(), stage, ok: !!ok };
+    if (extra && typeof extra === 'object') {
+      for (const k of ['ms','cached','media','mode','err','bytes','firstMs','slowSegMs','errorCode','w','h','items']) {
+        if (extra[k] !== undefined && extra[k] !== null) ev[k] = typeof extra[k] === 'string' ? extra[k].slice(0, 160) : extra[k];
+      }
+    }
+    run.events.push(ev);
+    if (run.events.length > 24) run.events.splice(0, run.events.length - 24);
+    if (ev.ms !== undefined) run.ms = ev.ms;
+    if (ev.cached !== undefined) run.cached = ev.cached;
+    if (ev.media !== undefined) run.mediaCount = ev.media;
+    if (ev.mode) run.mode = ev.mode;
+    if (!ok && ev.err) run.err = ev.err;
+    runTraceSave(run, important || !ok);
+  } catch {}
+}
+async function runTraceLoad(id) {
+  try {
+    let raw = null;
+    if (USE_REDIS && redisReady) raw = await redisCmd(['GET', 'lu-xhs-saver:run:' + id]);
+    else raw = runTraceMem.get(id) || null;
+    if (!raw) return null;
+    const run = JSON.parse(raw);
+    return run && Array.isArray(run.events) ? run : null;
+  } catch { return null; }
+}
 
 // ---------- v4126 瘦版指令（纯附加：旧端点/旧指令响应逐字不变） ----------
 // 两段式：POST /api/slim 解析一次并下发菜单文本+计划令牌；买家选完菜单后
@@ -2038,7 +2092,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     if (req.method === 'GET' && u.pathname === '/healthz') {
-      return json(res, 200, { ok: true, build: BUILD, service: 'lu-xhs-thin', ffmpeg: !!FFMPEG_BIN, lastImgPng, lastCollage, lastCollagePlan, lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), counts: healthCounts, lastRuns: (Array.isArray(data.runLog) ? data.runLog.slice(0, 5).map(r => ({ ...r, card: maskCard(r.card), url: undefined })) : []) });
+      return json(res, 200, { ok: true, build: BUILD, service: 'lu-xhs-thin', ffmpeg: !!FFMPEG_BIN, lastImgPng, lastCollage, lastCollagePlan, lastRequestAt, lastRequestStage, platformHealth, lastTraces: traceRing.slice(-10), counts: healthCounts, lastRuns: lastRuns.slice(-10), runTraceWritesToday });
     }
 
     // v4126-thin4 图片转 PNG 代理：验签 + 图床白名单 + 30MB 上限 + 串行转码 +
@@ -2507,24 +2561,54 @@ const server = http.createServer(async (req, res) => {
     }
 
    
+
+// v4126-thin16：App 下载补报 + 完整记录查询（见上方全程记录说明）
+if (req.method === 'POST' && u.pathname === '/api/run-report') {
+const body = JSON.parse(await readBody(req) || '{}');
+const id = String(body.runId || '').trim().toUpperCase();
+if (!/^R[0-9A-Z]{6,20}$/.test(id)) return json(res, 400, { ok: 'false', error: '编号不对' });
+const stage = ['download','save','live'].includes(body.stage) ? body.stage : 'download';
+const num = (v, max) => { const n = Number(v); return Number.isFinite(n) && n >= 0 ? Math.min(Math.round(n), max) : undefined; };
+let run = await runTraceLoad(id);
+if (!run) run = { id, createdAt: new Date().toISOString(), events: [], orphan: true };
+runEvent(run, 'app-' + stage, body.ok === true || body.ok === 'true', {
+  ms: num(body.ms, 86400000), firstMs: num(body.firstMs, 86400000),
+  slowSegMs: num(body.slowSegMs, 86400000), bytes: num(body.bytes, 1e12),
+  errorCode: Number.isFinite(Number(body.errorCode)) ? Math.max(-1e9, Math.min(Math.round(Number(body.errorCode)), 1e9)) : undefined, w: num(body.w, 100000), h: num(body.h, 100000),
+  err: typeof body.err === 'string' ? body.err : undefined,
+}, true);
+return json(res, 200, { ok: 'true', runId: id });
+}
+if (req.method === 'GET' && u.pathname === '/api/run-trace') {
+if (!ADMIN_KEY) return json(res, 503, { ok: false, error: '查询口令未配置' });
+const k = String(u.searchParams.get('k') || '');
+const a = Buffer.from(k), b = Buffer.from(ADMIN_KEY);
+if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return json(res, 401, { ok: false, error: '口令不对' });
+const id = String(u.searchParams.get('id') || '').trim().toUpperCase();
+const run = /^R[0-9A-Z]{6,20}$/.test(id) ? await runTraceLoad(id) : null;
+if (!run) return json(res, 404, { ok: false, error: '没找到这条记录（可能已过期或编号不对）' });
+return json(res, 200, { ok: true, run });
+}
+
 // ---------- v4126 瘦版：第一段 解析一次 + 下发菜单 ----------
 if (req.method === 'POST' && u.pathname === '/api/slim') {
 const body = JSON.parse(await readBody(req) || '{}');
-const runId = crypto.randomBytes(4).toString('hex');
+const run = { id: newRunId(), createdAt: new Date().toISOString(), events: [], ip: clientIpOf(req),
+  model: typeof body.model === 'string' ? body.model.slice(0, 60) : '', os: typeof body.os === 'string' ? body.os.slice(0, 60) : '' };
 if (!FREE_TEST) {
 normalizeData();
 const v = validateCard(body, clientIpOf(req));
-if (v.error) { traceRecord('xiaohongshu', 'parse', false, 'slim-validate-fail'); runLog({ runId, stage: 'validate', ok: false, err: v.error, device: String(body.deviceId || '').slice(0, 40) }); return json(res, v.code, { ok: 'false', error: v.error, daysLeft: v.daysLeft?? null});}
-if (!v.card.activatedAt) { traceRecord('xiaohongshu', 'parse', false, 'slim-not-activated'); return json(res, 200, { ok: 'false', error: '卡密尚未激活，请先激活'});}
+if (v.error) { traceRecord('xiaohongshu', 'parse', false, 'slim-validate-fail'); runEvent(run, 'validate', false, { err: v.error }); return json(res, v.code, { ok: 'false', error: v.error + '\n编号：' + run.id, runId: run.id, daysLeft: v.daysLeft?? null});}
+if (!v.card.activatedAt) { traceRecord('xiaohongshu', 'parse', false, 'slim-not-activated'); run.cardKey = v.card.key; runEvent(run, 'validate', false, { err: 'not-activated' }); return json(res, 200, { ok: 'false', error: '卡密尚未激活，请先激活\n编号：' + run.id, runId: run.id});}
 if (!v.card.deviceId && body.deviceId) { v.card.deviceId = body.deviceId; saveData(data);}
 touchCardMeta(v.card, { ip: clientIpOf(req), model: typeof body.model === 'string'? body.model: '', os: typeof body.os === 'string'? body.os: ''});
-body.__card = v.card;
+body.__card = v.card; run.cardKey = v.card.key;
 }
 const latestVerSlim = (data.appConfig && data.appConfig.latestVer) || 0;
 if (!FREE_TEST && latestVerSlim > 1) {
 const verSlim = parseFloat(body.ver);
 if (!(verSlim >= latestVerSlim)) {
-return json(res, 426, { ok: 'false', error: '发现新版本，请重新打开指令获取更新。', latestVer: latestVerSlim, updateUrl: signedUpdateUrl(req, body.__card)});
+runEvent(run, 'version-gate', false, { err: 'old-version' }); return json(res, 426, { ok: 'false', error: '发现新版本，请重新打开指令获取更新。\n编号：' + run.id, runId: run.id, latestVer: latestVerSlim, updateUrl: signedUpdateUrl(req, body.__card)});
 }
 }
 if (!FREE_TEST && data.appConfig && data.appConfig.appGate && process.env.APP_GATE_SECRET) {
@@ -2537,7 +2621,7 @@ const expect = crypto.createHmac('sha256', process.env.APP_GATE_SECRET)
 .update(`${body.card}|${body.deviceId}|${gateUrl}|${ts}`).digest('hex');
 gateOk = expect.length === parts[1].length && crypto.timingSafeEqual(Buffer.from(expect), Buffer.from(parts[1]));
 }
-if (!gateOk) return json(res, 403, { ok: 'false', error: '请先安装 LU Moment 后再使用'});
+if (!gateOk) { runEvent(run, 'app-gate', false, { err: 'app-gate' }); return json(res, 403, { ok: 'false', error: '请先安装 LU Moment 后再使用\n编号：' + run.id, runId: run.id}); }
 }
 // 首次运行须知（Jn 2026-12-19）：按卡在共用数据里存已读标记，第一次只下发须知弹窗、
 // 不下发菜单和计划令牌（删指令步骤也绕不过），不解析、不计次；买家点确定后重新运行即正常。
@@ -2549,18 +2633,18 @@ if (noticeImportSeen) {
 traceRecord('xiaohongshu', 'parse', true, 'slim-notice-import-seen');
 } else {
 traceRecord('xiaohongshu', 'parse', true, 'slim-notice-first');
-return json(res, 200, { ok: 'false', error: SLIM_NOTICE_TEXT + '\n\n点「好」后重新运行一次即可继续使用。'});
+runEvent(run, 'notice-first', true, {}, true); return json(res, 200, { ok: 'false', error: SLIM_NOTICE_TEXT + '\n\n点「好」后重新运行一次即可继续使用。', runId: run.id});
 }
 }
 if (body.__card) {
 rollCardDay(body.__card);
 const cap = Number((data.appConfig && data.appConfig.dailyCap) || 200);
-if (cap > 0 && body.__card.dayCount >= cap) { saveData(data); return json(res, 429, { ok: 'false', error: '⚠️ 触发小红书风控了：使用太频繁，平台把当前网络 IP 临时限制了，换个网络或晚点再试试'});}
+if (cap > 0 && body.__card.dayCount >= cap) { saveData(data); runEvent(run, 'daily-cap', false, { err: 'daily-cap' }); return json(res, 429, { ok: 'false', error: '⚠️ 触发小红书风控了：使用太频繁，平台把当前网络 IP 临时限制了，换个网络或晚点再试试\n编号：' + run.id, runId: run.id});}
 body.__card.dayCount++;
 }
 const url = extractLink(body.url || body.text || '');
-if (!url) { traceRecord('xiaohongshu', 'parse', false, 'slim-no-link'); runLog({ runId, stage: 'link', ok: false, err: 'no-link', card: body.__card ? body.__card.key : '' }); return json(res, 400, { ok: 'false', error: '没有找到链接'});}
-if (!XHS_HOSTS.test(url)) { traceRecord('xiaohongshu', 'parse', false, 'slim-not-xhs-link'); return json(res, 422, { ok: 'false', error: '只支持小红书链接'});}
+if (!url) { traceRecord('xiaohongshu', 'parse', false, 'slim-no-link'); runEvent(run, 'link', false, { err: 'no-link' }); return json(res, 400, { ok: 'false', error: '没有找到链接\n编号：' + run.id, runId: run.id});}
+if (!XHS_HOSTS.test(url)) { traceRecord('xiaohongshu', 'parse', false, 'slim-not-xhs-link'); runEvent(run, 'link', false, { err: 'not-xhs-link' }); return json(res, 422, { ok: 'false', error: '只支持小红书链接\n编号：' + run.id, runId: run.id});}
 const t0 = Date.now();
 const ctx = { calls: [], card: body.__card || null};
 try {
@@ -2568,15 +2652,17 @@ const result = await parseNote(url, ctx, String(body.text || body.url || ''));
 if (!result ||!Array.isArray(result.media) ||!result.media.length) throw new Error('没有解析到任何媒体');
 for (const m of result.media) if (m && typeof m.url === 'string' && m.url.startsWith('http://')) m.url = 'https://' + m.url.slice(7);
 const token = crypto.randomBytes(12).toString('hex');
-slimPlans.set(token, { result, url, text: String(body.text || body.url || ''), cardKey: body.__card? body.__card.key: '', at: Date.now()});
+run.url = url; run.noteId = result.noteId || null;
+slimPlans.set(token, { result, url, text: String(body.text || body.url || ''), cardKey: body.__card? body.__card.key: '', at: Date.now(), run });
 for (const [k, v] of slimPlans) if (Date.now() - v.at > 15 * 60 * 1000) slimPlans.delete(k);
 if (body.__card) { body.__card.useCount++; body.__card.lastUsedAt = new Date().toISOString();}
-traceRecord('xiaohongshu', 'parse', true, 'slim cached=' + (result.cached? '1': '0')); runLog({ runId, stage: 'parse', ok: true, ms: Date.now() - t0, cached: !!result.cached, noteId: result.noteId || '', card: body.__card ? body.__card.key : '', url });
+traceRecord('xiaohongshu', 'parse', true, 'slim cached=' + (result.cached? '1': '0'));
+runEvent(run, 'parse', true, { ms: Date.now() - t0, cached: result.cached ? 1 : 0, media: result.media.length }, Date.now() - t0 > 15000);
 prewarmCollage(result);
 recordParse({ ok: true, card: body.__card || null, cardKey: body.__card? body.__card.key: '', tikhubCalls: ctx.calls.length, cost: callCost(ctx.calls), cached:!!result.cached, saved: result.cached? COST_IMAGE_CALL: 0, ms: Date.now() - t0, noteId: result.noteId || null, title: result.text? result.text.title: '', url});
 saveData(data);
 return json(res, 200, {
-ok: 'true', planToken: token, runId,
+ok: 'true', planToken: token, runId: run.id,
 menuPrompt: '请选择保存方式',
 menuText: SLIM_MENU.map((x) => x[0]).join('\n'), menuPrompt: SLIM_MENU_PROMPT,
 daysLeft: body.__card? daysLeftOf(body.__card): null,
@@ -2584,29 +2670,12 @@ latestVer: latestVerSlim,
 updateUrl: body.__card? signedUpdateUrl(req, body.__card): '',
 });
 } catch (e) {
-traceRecord('xiaohongshu', 'parse', false, 'slim-parse-fail'); runLog({ runId, stage: 'parse', ok: false, ms: Date.now() - t0, err: e && e.message, card: body.__card ? body.__card.key : '', url });
+traceRecord('xiaohongshu', 'parse', false, 'slim-parse-fail');
+run.url = url; runEvent(run, 'parse', false, { ms: Date.now() - t0, err: String((e && e.message) || e).slice(0, 160) });
 recordParse({ ok: false, card: body.__card || null, cardKey: body.__card? body.__card.key: '', tikhubCalls: ctx.calls.length, cost: callCost(ctx.calls), ms: Date.now() - t0, error: e && e.message, url});
 saveData(data);
-return json(res, 422, { ok: 'false', error: '这个链接暂时没解析成功，可能是平台拦截或系统繁忙，请稍后重试，或换一条分享链接'});
+return json(res, 422, { ok: 'false', error: '这个链接暂时没解析成功，可能是平台拦截或系统繁忙，请稍后重试，或换一条分享链接\n编号：' + run.id, runId: run.id});
 }
-}
-
-// thin16：App 下载结果上报（完成/失败/慢），进全程记录，后台可查真实原因
-if (req.method === 'POST' && u.pathname === '/api/app-report') {
-const body = JSON.parse(await readBody(req) || '{}');
-let cardKey = '';
-if (!FREE_TEST) {
-normalizeData();
-const v = validateCard(body, clientIpOf(req));
-if (v.error) return json(res, v.code, { ok: 'false', error: v.error });
-cardKey = v.card.key;
-}
-runLog({ stage: 'app-download', ok: body.ok === true || body.ok === 'true',
-  ms: Number(body.ms) || 0, firstByteMs: Number(body.firstByteMs) || 0,
-  slowestSegMs: Number(body.slowestSegMs) || 0, bytes: Number(body.bytes) || 0,
-  host: String(body.host || '').slice(0, 80), err: body.err || '', card: cardKey,
-  device: String(body.deviceId || '').slice(0, 40) });
-return json(res, 200, { ok: 'true' });
 }
 
 // ---------- v4126 瘦版：第二段 按所选菜单下发执行计划（不重复解析） ----------
@@ -2622,11 +2691,13 @@ card = v.card;
 }
 const entry = slimPlans.get(String(body.planToken || ''));
 if (!entry || Date.now() - entry.at > 15 * 60 * 1000 || (card && entry.cardKey && entry.cardKey!== card.key)) {
-return json(res, 200, { ok: 'false', error: '这次保存已过期，请重新运行一次'});
+const orphanRun = (entry && entry.run) || { id: newRunId(), createdAt: new Date().toISOString(), events: [], cardKey: card ? card.key : '' };
+runEvent(orphanRun, 'plan', false, { err: entry ? 'plan-expired-or-card-mismatch' : 'plan-token-unknown' });
+return json(res, 200, { ok: 'false', error: '这次保存已过期，请重新运行一次\n编号：' + orphanRun.id, runId: orphanRun.id});
 }
 const chosen = String(body.chosen || '').trim();
 const found = SLIM_MENU.find((x) => x[0] === chosen);
-if (!found) return json(res, 200, { ok: 'false', error: '没有选保存方式，请重新运行一次'});
+if (!found) { if (entry.run) runEvent(entry.run, 'plan', false, { err: 'no-mode-chosen' }); return json(res, 200, { ok: 'false', error: '没有选保存方式，请重新运行一次' + (entry.run ? '\n编号：' + entry.run.id : ''), runId: entry.run ? entry.run.id : undefined}); }
 const mode = found[1];
 let result = entry.result;
 // 实况原声按需升级：仅实况模式触发（与旧指令同一规则，一键全存永不触发）；
@@ -2656,8 +2727,13 @@ if (nid) cacheSet(nid, result).catch(() => {});
 recordParse({ ok: true, card, cardKey: card? card.key: '', tikhubCalls: ctx.calls.length, cost: callCost(ctx.calls), cached:!ctx.calls.length, saved: 0, ms: 0, noteId: result.noteId || null, title: result.text? result.text.title: '', url: entry.url});
 saveData(data);
 }
-traceRecord('xiaohongshu', 'parse', true, 'slim-plan mode=' + mode); runLog({ stage: 'plan', ok: true, mode, card: card ? card.key : '', url: entry.url });
-return json(res, 200, slimPlanOf(result, entry.url, mode, requestOrigin(req)));
+traceRecord('xiaohongshu', 'parse', true, 'slim-plan mode=' + mode);
+const slimPlan = slimPlanOf(result, entry.url, mode, requestOrigin(req));
+if (entry.run) {
+  slimPlan.runId = entry.run.id;
+  runEvent(entry.run, 'plan', true, { mode, items: (slimPlan.albumItems || []).length + (slimPlan.fileItems || []).length + (slimPlan.livePairs || []).length + (slimPlan.videoUrl ? 1 : 0) });
+}
+return json(res, 200, slimPlan);
 }
 
  // ---------- 管理后台（ADMIN_KEY 守卫） ----------
@@ -2784,4 +2860,4 @@ if (require.main === module) {
   initData().finally(() => server.listen(PORT, () => console.log('LU小红书保存助手 listening on ' + PORT + ', tikhub=' + (TIKHUB_KEY ? 'on' : 'off') + ', store=' + (USE_REDIS && redisReady ? 'redis' : 'file') + ', freeTest=' + FREE_TEST)));
 }
 
-module.exports = { imgMagicFormat, signImgPngToken, verifyImgPngToken, imgPngHostAllowed, signCollageToken, verifyCollageToken, collageGrid, parseViaPage, parseViaTikhub, parseNote, resolveShortLink, mergeResults, toOriginalImage, extractLink, liveSoundPendingOf, buildGroups, coverFieldsOf, xhsCoverFileName, slimPlanOf, SLIM_MENU, collageFile, prewarmCollage, collagePayloadOf, server, cacheGet, cacheSet, initData };
+module.exports = { newRunId, runEvent, runTraceLoad, runTraceMem, lastRuns, imgMagicFormat, signImgPngToken, verifyImgPngToken, imgPngHostAllowed, signCollageToken, verifyCollageToken, collageGrid, parseViaPage, parseViaTikhub, parseNote, resolveShortLink, mergeResults, toOriginalImage, extractLink, liveSoundPendingOf, buildGroups, coverFieldsOf, xhsCoverFileName, slimPlanOf, SLIM_MENU, collageFile, prewarmCollage, collagePayloadOf, server, cacheGet, cacheSet, initData };
