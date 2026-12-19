@@ -1396,7 +1396,7 @@ const PRIVACY_HTML = `<!DOCTYPE html>
 </div></div></body></html>`;
 
 // v4122: /healthz 状态接口（build/platformHealth/lastTraces/counts，不含卡密/链接）
-const BUILD = 'v4126-thin14';
+const BUILD = 'v4126-thin15';
 const traceRing = [];
 const platformHealth = {};
 const healthCounts = { activateOk: 0, activateFail: 0, checkOk: 0, checkFail: 0, parseOk: 0, parseFail: 0 };
@@ -1435,7 +1435,7 @@ const SLIM_MENU = [
 ];
 const SLIM_MENU_PROMPT = '📕 LU小红书保存助手为你：';
 // 使用须知（Jn 2026-12-19 确认文案，原样下发）：首次运行弹窗 + 菜单常驻项共用。
-const SLIM_NOTICE_TEXT = '支持小红书最高 4K 原画、实况live照片、图片、封面、文案、热门评论保存。\n功能：一键全存、存到文件、提取音频、复制文案、备份到备忘录、反馈给卖家\n🌐 官网 lumoment.cn\n备注：如点「添加」无反应，请点「跳过设置」\n— 📕 LU红书助手 @Yelan516_';
+const SLIM_NOTICE_TEXT = '支持小红书最高 4K 原画、实况live照片、图片、封面、文案、热门评论保存。\n功能：一键全存、存到文件、提取音频、复制文案、备份到备忘录、反馈给卖家\n\n🌐 官网 lumoment.cn\n\n— 📕 LU红书助手 @Yelan516_';
 const slimPlans = new Map(); // token -> {result, url, text, cardKey, at}
 function slimCleanTitle(text) {
 return String((text && (text.title || String(text.body || '').split(/\r?\n/)[0] || text.author)) || '')
@@ -2518,10 +2518,15 @@ if (!gateOk) return json(res, 403, { ok: 'false', error: '请先安装 LU Moment
 // 首次运行须知（Jn 2026-12-19）：按卡在共用数据里存已读标记，第一次只下发须知弹窗、
 // 不下发菜单和计划令牌（删指令步骤也绕不过），不解析、不计次；买家点确定后重新运行即正常。
 if (!FREE_TEST && body.__card && !body.__card.noticeReadAt) {
+const noticeImportSeen = typeof body.noticeImport === 'string' && body.noticeImport.trim().length >= 10;
 body.__card.noticeReadAt = new Date().toISOString();
 saveData(data);
+if (noticeImportSeen) {
+traceRecord('xiaohongshu', 'parse', true, 'slim-notice-import-seen');
+} else {
 traceRecord('xiaohongshu', 'parse', true, 'slim-notice-first');
-return json(res, 200, { ok: 'false', error: SLIM_NOTICE_TEXT + '\n\n点「确定」后重新运行一次即可继续使用。'});
+return json(res, 200, { ok: 'false', error: SLIM_NOTICE_TEXT + '\n\n点「好」后重新运行一次即可继续使用。'});
+}
 }
 if (body.__card) {
 rollCardDay(body.__card);
